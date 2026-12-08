@@ -1984,6 +1984,7 @@ def whoami(ctx: typer.Context) -> None:
     state.console.print(table)
 
 
+@app.command("netcheck", help="Shortcut for doctor. Check CLI connectivity and authentication.")
 @app.command("doctor")
 def doctor(ctx: typer.Context) -> None:
     """Run connectivity and auth diagnostics.
@@ -3424,6 +3425,7 @@ def devices_port_forward(
         _print_json(result)
 
 
+@app.command("ssh", help="Open SSH through Dataplicity. Use HASH or USER@HASH.")
 @devices_app.command("ssh")
 def devices_ssh(
     ctx: typer.Context,
@@ -3464,6 +3466,14 @@ def devices_ssh(
     if state.json_output:
         _print_json({"ok": False, "detail": "`devices ssh` is interactive and not available in --json mode."})
         raise typer.Exit(code=2)
+    is_shortcut = ctx.parent is not None and ctx.parent.parent is None
+    if is_shortcut and device_hash and "@" in device_hash:
+        target_user, device_hash = device_hash.split("@", 1)
+        if not target_user or not device_hash or "@" in device_hash:
+            raise typer.BadParameter("Use USER@HASH with a Linux username and device hash.", param_hint="target")
+        if user is not None and user != target_user:
+            raise typer.BadParameter("Conflicting SSH usernames. Use one username.", param_hint="--user")
+        user = target_user
     if not shutil.which("ssh"):
         _show_error(state.console, "`ssh` executable not found on PATH.")
         raise typer.Exit(code=1)
@@ -3646,6 +3656,61 @@ def devices_connect(ctx: typer.Context, device_hash: Optional[str] = typer.Argum
     devices_terminal(ctx, device_hash=device_hash)
 
 
+async def _run_device_command(
+    state: AppContext,
+    resolved_hash: str,
+    command: str,
+    timeout_seconds: Optional[float],
+    connect_timeout: int,
+) -> str:
+    from .remote_access import run_single_command
+
+    async with _jwt_keepalive(state):
+        verbose = state.debug and (not state.json_output)
+        if verbose:
+            state.console.print(f"[blue]Connecting to {resolved_hash}...[/blue]")
+        ws_url = await _resolve_m2m_url(
+            state,
+            resolved_hash,
+            request_timeout=connect_timeout,
+        )
+        m2m = _m2m_client(state, ws_url)
+        try:
+            await asyncio.wait_for(m2m.connect(), timeout=float(connect_timeout))
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Timed out after {connect_timeout}s while opening remote transport."
+            ) from exc
+        try:
+            if verbose:
+                state.console.print("[blue]Authorising remote session...[/blue]")
+            identity = await m2m.wait_for_identity(timeout=float(connect_timeout))
+            response = _open_remote_access_port(
+                state,
+                resolved_hash,
+                {"m2m_identity": identity, "service": "terminal"},
+            )
+            if not response.ok:
+                raise RuntimeError(response.text or "Unable to open terminal")
+            channel_port = await _wait_for_remote_channel(m2m, response, timeout=float(connect_timeout))
+            if verbose:
+                if timeout_seconds is None:
+                    state.console.print("[blue]Running command (no timeout)...[/blue]")
+                else:
+                    state.console.print(f"[blue]Running command (timeout {int(timeout_seconds)}s)...[/blue]")
+            output_bytes = await run_single_command(
+                m2m,
+                channel_port,
+                command,
+                timeout_seconds=timeout_seconds,
+                first_response_timeout_seconds=float(min(connect_timeout, 8)),
+                idle_timeout_seconds=min(timeout_seconds if timeout_seconds is not None else float(connect_timeout), 8.0),
+            )
+            return output_bytes.decode("utf-8", "replace")
+        finally:
+            await m2m.close()
+
+
 @devices_app.command("run")
 def devices_run(
     ctx: typer.Context,
@@ -3679,56 +3744,10 @@ def devices_run(
     resolved_hash = _resolve_device_hash_interactive(state, device_hash, action_name="run command")
     timeout_seconds: Optional[float] = None if no_timeout else float(timeout)
 
-    async def runner() -> str:
-        from .remote_access import run_single_command
-
-        async with _jwt_keepalive(state):
-            verbose = state.debug and (not state.json_output)
-            if verbose:
-                state.console.print(f"[blue]Connecting to {resolved_hash}...[/blue]")
-            ws_url = await _resolve_m2m_url(
-                state,
-                resolved_hash,
-                request_timeout=connect_timeout,
-            )
-            m2m = _m2m_client(state, ws_url)
-            try:
-                await asyncio.wait_for(m2m.connect(), timeout=float(connect_timeout))
-            except asyncio.TimeoutError as exc:
-                raise RuntimeError(
-                    f"Timed out after {connect_timeout}s while opening remote transport."
-                ) from exc
-            try:
-                if verbose:
-                    state.console.print("[blue]Authorising remote session...[/blue]")
-                identity = await m2m.wait_for_identity(timeout=float(connect_timeout))
-                response = _open_remote_access_port(
-                    state,
-                    resolved_hash,
-                    {"m2m_identity": identity, "service": "terminal"},
-                )
-                if not response.ok:
-                    raise RuntimeError(response.text or "Unable to open terminal")
-                channel_port = await _wait_for_remote_channel(m2m, response, timeout=float(connect_timeout))
-                if verbose:
-                    if timeout_seconds is None:
-                        state.console.print("[blue]Running command (no timeout)...[/blue]")
-                    else:
-                        state.console.print(f"[blue]Running command (timeout {int(timeout_seconds)}s)...[/blue]")
-                output_bytes = await run_single_command(
-                    m2m,
-                    channel_port,
-                    command,
-                    timeout_seconds=timeout_seconds,
-                    first_response_timeout_seconds=float(min(connect_timeout, 8)),
-                    idle_timeout_seconds=float(min(timeout if not no_timeout else connect_timeout, 8)),
-                )
-                return output_bytes.decode("utf-8", "replace")
-            finally:
-                await m2m.close()
-
     try:
-        output = asyncio.run(runner())
+        output = asyncio.run(
+            _run_device_command(state, resolved_hash, command, timeout_seconds, connect_timeout)
+        )
     except Exception as exc:
         message = str(exc) or "Remote command failed"
         if state.json_output:
@@ -3753,6 +3772,51 @@ def devices_run(
             sys.stdout.write("\n")
 
 
+@app.command("ping")
+def top_level_ping(
+    ctx: typer.Context,
+    device_hash: str = typer.Argument(..., help="Device hash from dataplicity status"),
+    timeout: int = typer.Option(8, "--timeout", min=1, help="Seconds to wait for the device reply after setup"),
+    connect_timeout: int = typer.Option(15, "--connect-timeout", min=1, help="Seconds allowed per connection wait"),
+) -> None:
+    """Check if a device replies over its Dataplicity agent terminal.
+
+    Requires remote terminal permission. Reports elapsed time including session setup.
+    """
+    from .remote_access import CommandTimeoutError
+
+    state = _ctx(ctx)
+    _require_auth(state)
+    token = secrets.token_hex(12)
+    reply = f"dp-ping-{token}"
+    # A terminal may echo the command. Only the reply contains the complete token.
+    command = f"printf '%s%s\\n' 'dp-ping-' '{token}'"
+    started = time.monotonic()
+    try:
+        output = asyncio.run(
+            _run_device_command(state, device_hash, command, float(timeout), connect_timeout)
+        )
+        if reply not in output.splitlines():
+            raise RuntimeError("The device terminal did not return the probe reply.")
+    except Exception as exc:
+        if isinstance(exc, CommandTimeoutError):
+            message = f"The device terminal did not reply within {timeout}s."
+        else:
+            message = str(exc) or "Device probe failed."
+        if state.json_output:
+            _print_json({"ok": False, "device_hash": device_hash, "detail": message})
+        else:
+            _show_error(state.console, message)
+        raise typer.Exit(code=1) from None
+
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    if state.json_output:
+        _print_json({"ok": True, "device_hash": device_hash, "elapsed_ms": elapsed_ms})
+    else:
+        typer.echo(f"Reply from {device_hash} via Dataplicity agent in {elapsed_ms} ms (including setup).")
+
+
+@app.command("status", help="Shortcut for devices list. Show your fleet and device status.")
 @app.command("ls")
 def top_level_ls(
     ctx: typer.Context,

@@ -275,6 +275,17 @@ Install shell completion:
 dataplicity --install-completion
 ```
 
+## Shortcuts for Tailscale users
+
+| Familiar command | Dataplicity shortcut |
+| --- | --- |
+| `tailscale status` | `dataplicity status` lists managed devices. Use `dataplicity --json status` for scripts. |
+| `tailscale netcheck` | `dataplicity netcheck` checks the CLI's gateway connectivity and authentication. |
+| `tailscale ping gateway` | `dataplicity ping HASH` waits for a reply from the device's agent terminal. The elapsed time includes opening the session. |
+| `tailscale ssh user@gateway` | `dataplicity ssh USER@HASH` opens a tunnel to the device's SSH server and uses the Linux account's normal SSH authentication. |
+
+Use the device hash (the **Serial** column in `dataplicity status`) in place of `HASH`. The ping needs terminal permission and checks the agent path. Use `dataplicity connect HASH` for an interactive agent terminal. The SSH shortcut also accepts `dataplicity ssh HASH --user USER` and all `devices ssh` options.
+
 ## Notes
 
 - Secrets are never printed to stdout.
