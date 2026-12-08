@@ -3472,7 +3472,7 @@ def devices_ssh(
         if not target_user or not device_hash or "@" in device_hash:
             raise typer.BadParameter("Use USER@HASH with a Linux username and device hash.", param_hint="target")
         if user is not None and user != target_user:
-            raise typer.BadParameter("The username in USER@HASH conflicts with --user.", param_hint="--user")
+            raise typer.BadParameter("Conflicting SSH usernames. Use one username.", param_hint="--user")
         user = target_user
     if not shutil.which("ssh"):
         _show_error(state.console, "`ssh` executable not found on PATH.")

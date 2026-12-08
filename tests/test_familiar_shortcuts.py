@@ -81,7 +81,7 @@ def test_ssh_shortcut_uses_existing_ssh_flow(invoke, args, expected_user):
     [
         (["ssh", "@gateway-id"], "Use USER@HASH"),
         (["ssh", "support@"], "Use USER@HASH"),
-        (["ssh", "support@gateway-id", "--user", "other"], "conflicts with --user"),
+        (["ssh", "support@gateway-id", "--user", "other"], "Conflicting SSH usernames"),
     ],
 )
 def test_ssh_rejects_ambiguous_target(invoke, args, message):
