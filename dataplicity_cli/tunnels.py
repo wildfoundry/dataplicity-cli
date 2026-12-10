@@ -5,6 +5,8 @@ import asyncio
 import re
 import random
 import threading
+import time
+from collections import deque
 from contextlib import suppress
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -135,6 +137,7 @@ class TunnelSession:
         self.session: Optional[dict] = None
         self.m2m: Optional[TunnelM2MClient] = None
         self.frame_bytes = 65536
+        self._history_reports = deque(maxlen=64)
 
     def _emit(self, event: dict) -> None:
         self.stats.record(event)
@@ -150,7 +153,11 @@ class TunnelSession:
         assert self.session is not None
         while True:
             await asyncio.sleep(min(15, max(1, self.session.get("heartbeat_seconds", 15))))
-            renewed = await self.control.call("POST", f"sessions/{self.session['session_id']}/heartbeat/", payload={"generation": self.session["generation"]})
+            payload = {"generation": self.session["generation"]}
+            if self._history_reports:
+                payload["connection_history"] = list(self._history_reports)
+                self._history_reports.clear()
+            renewed = await self.control.call("POST", f"sessions/{self.session['session_id']}/heartbeat/", payload=payload)
             self.stats.update_limits(renewed)
             self.frame_bytes = min(self.frame_bytes, frame_limit(renewed))
             if self.m2m is not None:
@@ -224,19 +231,51 @@ class TunnelSession:
         assert self.m2m is not None and self.session is not None
         m2m = self.m2m
         streams: set[asyncio.Task] = set()
+        generation = self.session["generation"]
+
+        def report(receipt, outcome, **details):
+            if receipt:
+                self._history_reports.append({"receipt": receipt, "outcome": outcome, **details})
 
         async def serve(instruction: dict) -> None:
             channel = int(instruction[b"port"])
             writer = None
+            receipt = None
+            connected_at = None
+            sent = received = 0
+
+            def progress(event):
+                nonlocal sent, received
+                # Report from the consumer's perspective.
+                if event.kind == "bytes_down":
+                    sent += event.bytes_count
+                elif event.kind == "bytes_up":
+                    received += event.bytes_count
+                self._progress(event)
+
             self._emit({"event": "connection_opened", "name": self.name})
             try:
-                if instruction.get(b"target_port") != port or instruction.get(b"generation") != self.session["generation"]:
+                if instruction.get(b"target_port") != port or instruction.get(b"generation") != generation:
                     raise TunnelError("Relay instruction does not match the admitted publisher.")
-                reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=10)
-                await bridge_tcp_channel(m2m, channel, reader, writer, event_callback=self._progress)
+                token = instruction.get(b"history_receipt")
+                if isinstance(token, bytes) and token.isascii() and len(token) <= 1536:
+                    receipt = token.decode("ascii")
+                try:
+                    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=10)
+                except (OSError, asyncio.TimeoutError) as exc:
+                    reason = ("connection_refused" if isinstance(exc, ConnectionRefusedError) else
+                              "dial_timeout" if isinstance(exc, asyncio.TimeoutError) else "dial_failed")
+                    report(receipt, "failed", reason=reason)
+                    raise
+                connected_at = time.monotonic()
+                report(receipt, "connected")
+                await bridge_tcp_channel(m2m, channel, reader, writer, event_callback=progress)
             except (OSError, asyncio.TimeoutError, TunnelError):
                 self._emit({"event": "stream_closed", "name": self.name, "detail": f"Stream ended; check the local service on port {port}."})
             finally:
+                if connected_at is not None:
+                    report(receipt, "connected", duration_ms=int((time.monotonic() - connected_at) * 1000),
+                           bytes_sent=sent, bytes_received=received)
                 with suppress(Exception):
                     await m2m.close_channel(channel)
                 if writer:
