@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from dataplicity_cli.remote_access import bridge_tcp_channel, run_port_forward
 from dataplicity_cli.tunnel_dashboard import TunnelStats
+from dataplicity_cli.tunnels import TunnelSession
 
 
 class PairedM2M:
@@ -33,6 +34,56 @@ class PairedM2M:
 
 
 class SocketTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publisher_reports_local_refusal_then_success_on_same_target(self):
+        class Publisher(PairedM2M):
+            def __init__(self):
+                super().__init__()
+                self.instructions = asyncio.Queue()
+                self.closed = asyncio.Queue()
+
+            async def close_channel(self, channel):
+                await self.closed.put(channel)
+
+        publisher = Publisher()
+        consumer = PairedM2M()
+        publisher.other, consumer.other = consumer, publisher
+        session = TunnelSession(Mock(), "test-api", Mock())
+        session.m2m = publisher
+        session.session = {"session_id": "publisher", "generation": 1}
+
+        async def service(reader, writer):
+            writer.write(await reader.read())
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            target = reserved.getsockname()[1]
+
+        def instruction(channel, receipt):
+            return {b"port": channel, b"generation": 1, b"target_port": target, b"history_receipt": receipt}
+
+        serving = asyncio.create_task(session._serve_publisher(target))
+        try:
+            await publisher.instructions.put(instruction(1, b"refused"))
+            self.assertEqual(await asyncio.wait_for(publisher.closed.get(), 3), 1)
+            self.assertEqual(session._history_reports[-1], {
+                "receipt": "refused", "outcome": "failed", "reason": "connection_refused",
+            })
+            async with await asyncio.start_server(service, "127.0.0.1", target):
+                await publisher.instructions.put(instruction(2, b"connected"))
+                await consumer.send_route(2, b"hello")
+                await consumer.send_channel_eof(2)
+                self.assertEqual(await asyncio.wait_for(consumer.channel_queue(2).get(), 3), b"hello")
+                self.assertEqual(await asyncio.wait_for(publisher.closed.get(), 3), 2)
+                self.assertEqual(session._history_reports[-2], {"receipt": "connected", "outcome": "connected"})
+                self.assertEqual(session._history_reports[-1]["bytes_sent"], 5)
+                self.assertEqual(session._history_reports[-1]["bytes_received"], 5)
+        finally:
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+
     async def test_http_and_binary_multistream_half_close(self):
         publisher = PairedM2M()
         consumer = PairedM2M()

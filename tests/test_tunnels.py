@@ -84,11 +84,17 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         session = self.session()
         session.session = {"session_id": "s", "generation": 4, "heartbeat_seconds": 1}
         session.m2m = Mock()
+        report = {"receipt": "opaque", "outcome": "failed", "reason": "connection_refused"}
+        session._history_reports.append(report)
         session.control.call.side_effect = [{"limits": {"frame_bytes": 1024}}, TunnelError("revoked", "revoked")]
         with patch("dataplicity_cli.tunnels.asyncio.sleep", new=AsyncMock()):
             with self.assertRaises(TunnelError):
                 await session._heartbeat()
         session.control.call.assert_awaited_with("POST", "sessions/s/heartbeat/", payload={"generation": 4})
+        self.assertEqual(session.control.call.await_args_list[0].kwargs["payload"], {
+            "generation": 4, "connection_history": [report],
+        })
+        self.assertFalse(session._history_reports)
         self.assertEqual(session.m2m.frame_bytes, 1024)
 
         async def pending():
