@@ -163,3 +163,50 @@ def test_identity_busy_can_resume_status_checks_but_never_reposts_create():
             workspace.create(next(builds(CAT)), "web", KEY, "once")
         sleep.assert_called_once()
     assert [call.args[0] for call in api.request.call_args_list] == ["GET", "GET", "POST"]
+
+
+def test_human_status_keeps_guest_state_separate_from_operation(run, monkeypatch, tmp_path):
+    pending = dict(SERVER, state="pending", operation_state="claimed", address=None, network_attached=False)
+    data = dict(DATA, servers=[pending, dict(SERVER, name="web-02")])
+    monkeypatch.setenv("COLUMNS", "80")
+    with patch("dataplicity_cli.api.ApiClient.request", return_value=ok(data)):
+        result = run("vps", "list", "--org", ORG)
+        assert result.exit_code == 0, result.output
+        assert all(x in result.output for x in ("Last operation", "Pending", "Picked up by host", "Running", "Completed"))
+        raw = run("--json", "vps", "list", "--org", ORG)
+        assert json.loads(raw.output)["servers"] == data["servers"]
+    pub = tmp_path / "test.pub"
+    pub.write_text(KEY)
+    with patch("dataplicity_cli.api.ApiClient.request", side_effect=[
+            ok(DATA), ok(dict(id=ID, operation_id="op")), ok(data), ok(DATA)]), patch("dataplicity_cli.cli.time.sleep"):
+        created = run("vps", "create", "web-01", "--org", ORG, "--public-key", str(pub))
+        assert created.exit_code == 0, created.output
+        assert "Picked up by host" in created.output and "Completed" in created.output
+        assert "web-01 is running at 10.0.0.22" in created.output
+        assert "dataplicity ssh web-01 -i " in created.output
+
+
+def test_read_only_history_by_name_and_uuid_preserves_raw_status(run):
+    events = [dict(action="boot", state="applied", created_at="2026-07-01T03:00:00Z"),
+              dict(action="create", state="outcome-unknown", created_at="2026-06-01T03:00:00+00:00")]
+    old = dict(SERVER, state="decommissioned", recent_operations=events)
+    with patch("dataplicity_cli.api.ApiClient.request", return_value=ok(dict(DATA, servers=[old]))) as api:
+        human = run("vps", "history", "web-01", "--org", ORG)
+        assert human.exit_code == 0, (human.output, human.exception)
+        assert "Start server" in human.output and "Completed" in human.output
+        assert "Create server" in human.output and "Awaiting confirmation" in human.output
+        raw = run("--json", "vps", "history", ID, "--org", ORG)
+        assert json.loads(raw.output)["recent_operations"] == events
+        assert all(c.args[0] == "GET" for c in api.call_args_list)
+        api.return_value = ok(dict(DATA, servers=[old, dict(SERVER, id=str(uuid4()))]))
+        assert run("vps", "history", "web-01", "--org", ORG).exit_code == 1
+        api.return_value = ok(DATA)
+        assert "No recent operations" in run("vps", "history", ID, "--org", ORG).output
+
+
+def test_readable_build_choice(run):
+    cat = dict(CAT, images=[dict(id="ubuntu", name="Ubuntu", version="26.04")],
+               sizes=[dict(SIZE, vcpus=1, memory_mib=2048, disk_gib=24)])
+    with patch("dataplicity_cli.api.ApiClient.request", return_value=ok(dict(DATA, catalogue=cat))):
+        result = run("vps", "options", "--org", ORG)
+        assert "Ubuntu 26.04" in result.output and "2 GiB RAM" in result.output and NET not in result.output

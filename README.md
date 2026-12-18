@@ -285,12 +285,18 @@ permissions and capacity.
 dataplicity vps options
 dataplicity vps create web-01 --public-key ~/.ssh/id_ed25519.pub
 dataplicity vps list
+dataplicity vps history web-01
 dataplicity ssh web-01
 ```
 
 Creation sends only your Ed25519 public key. If several builds match, choose
 one at the prompt. The CLI waits for the server to report a running state.
 If the wait times out, check `dataplicity vps list` before submitting another build.
+
+History shows up to ten recent operations in local time, newest first. A host
+can pick up a request before the server is ready. If the CLI shows “Awaiting
+confirmation”, check history again before submitting another request. Use
+`dataplicity --json vps history web-01` for the original timestamps and statuses.
 
 On a server enabled for private SSH, Dataplicity authorises the private connection
 and your local OpenSSH client authenticates to the guest as `vmadmin`. No Connector

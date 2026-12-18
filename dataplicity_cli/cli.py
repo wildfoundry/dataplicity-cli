@@ -3455,8 +3455,63 @@ def _vps_error(state, exc):
 
 def _vps_label(catalogue, build):
     net = next(n for n in catalogue["networks"] if n["id"] == build["network_id"])
-    return (f"{net['region_name']} / {net['name']} ({net['id']})  "
-            f"{build['image']}  {build['instance_class']}  {build['template']}")
+    image = next((i for i in catalogue.get("images", []) if i["id"] == build["image"]), {})
+    os_name = " ".join(filter(None, [image.get("name"), image.get("version")])) or build["image"]
+    size = next((v for v in catalogue["sizes"] if v["id"] == build["instance_class"]
+                 and build["network_id"] in v["network_ids"] and build["image"] in v["image_ids"]
+                 and build["template"] in v["template_ids"]), {})
+    specs = build["instance_class"]
+    if all(size.get(k) for k in ("vcpus", "memory_mib", "disk_gib")):
+        specs = (f"{size['vcpus']} vCPU, {size['memory_mib'] / 1024:g} GiB RAM, "
+                 f"{size['disk_gib']} GiB disk")
+    return f"{net['region_name']} · {net['name']} · {os_name} · {specs}"
+
+
+def _vps_operation_label(status):
+    return {
+        "dispatching": "Sending to host", "queued": "Waiting for host", "accepted": "Accepted", "claimed": "Picked up by host",
+        "running": "In progress", "applied": "Completed", "succeeded": "Completed",
+        "outcome-unknown": "Awaiting confirmation", "outcome_unknown": "Awaiting confirmation",
+        "failed": "Failed", "expired": "Expired", "cancelled": "Cancelled",
+    }.get(status, "Unknown" if status else "-")
+
+
+def _vps_find(data, target, *, archived=False):
+    from .vps import VPSError
+    matches = [r for r in data["servers"] if not r.get("kind") and not r.get("operator")
+               and (archived or r["state"] != "decommissioned") and target in (r["name"], r["id"])]
+    if len(matches) != 1:
+        raise VPSError("Select one VPS by name or UUID. Run dataplicity --json vps list.")
+    return matches[0]
+
+
+@vps_app.command("history")
+def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Option(None, "--org")) -> None:
+    """Show up to 10 recent operations for a VPS name or UUID, newest first."""
+    from .vps import VPSError
+    state = _ctx(ctx)
+    try:
+        row = _vps_find(_vps_workspace(ctx, org).read(), target, archived=True)
+        events = row.get("recent_operations", [])[:10]
+        if state.json_output:
+            _print_json({"id": row["id"], "name": row["name"], "recent_operations": events})
+            return
+        typer.echo(f"{row['name']} — {row['state'].capitalize()}")
+        if not events:
+            typer.echo("No recent operations to show.")
+            return
+        actions = {"create": "Create server", "boot": "Start server", "shutdown": "Shut down",
+                   "reboot": "Restart", "hard_reset": "Force restart", "refresh_ip": "Refresh IP",
+                   "decommission": "Retire server", "backup": "Back up", "restore": "Restore backup",
+                   "resize": "Resize", "replace_ssh_key": "Replace SSH key"}
+        table = Table("Requested (local time)", "Action", "Status")
+        for event in events:
+            when = dt.datetime.fromisoformat(event["created_at"].replace("Z", "+00:00")).astimezone()
+            action = actions.get(event["action"], event["action"].replace("_", " ").capitalize())
+            table.add_row(when.strftime("%d %b %Y %H:%M:%S"), Text(action), _vps_operation_label(event["state"]))
+        state.console.print(table)
+    except (VPSError, ValueError, TypeError, KeyError) as exc:
+        _vps_error(state, exc)
 
 
 @vps_app.command("list")
@@ -3470,10 +3525,16 @@ def vps_list(ctx: typer.Context, org: Optional[str] = typer.Option(None, "--org"
         if state.json_output:
             _print_json({"servers": servers})
             return
-        table = Table("Name", "State", "Private IP", "Size", "Operation", "ID")
+        columns = {"name": "Name", "state": "State", "address": "Private IP"}
+        if state.console.width >= 94:
+            columns["instance_class"] = "Size"
+        columns["operation_state"] = "Last operation"
+        if state.console.width >= 145:
+            columns["id"] = "ID"
+        table = Table(*columns.values())
         for server in servers:
-            table.add_row(*(Text(str(server.get(k) or "-")) for k in
-                            ("name", "state", "address", "instance_class", "operation_state", "id")))
+            display = dict(server, state=server["state"].capitalize(), operation_state=_vps_operation_label(server.get("operation_state")))
+            table.add_row(*(Text(str(display.get(k) or "-")) for k in columns))
         state.console.print(table)
     except (VPSError, ValueError, TypeError, KeyError) as exc:
         _vps_error(state, exc)
@@ -3536,12 +3597,12 @@ def vps_create(
             options = [options[selected - 1]]
         request_id = request_id or secrets.token_hex(16)
         if not state.json_output:
-            typer.echo(f"Creating {name} on {_vps_label(cat, options[0])} (request {request_id})", err=True)
+            typer.echo(f"Creating {name} in {_vps_label(cat, options[0])}", err=True)
         result = workspace.create(options[0], name, key, request_id)
         operation, ident = result["operation_id"], result["id"]
         result.update(idempotency_key=request_id, ready=False)
         if not state.json_output:
-            typer.echo(f"Accepted operation {operation} for {ident}", err=True)
+            typer.echo(f"Build request accepted for {name}.", err=True)
         if wait:
             last_status = None
             end = time.monotonic() + timeout
@@ -3550,19 +3611,20 @@ def vps_create(
                 row = next((s for s in current["servers"] if s["id"] == ident), None)
                 if row and not state.json_output and row.get("operation_state") != last_status:
                     last_status = row["operation_state"]
-                    typer.echo(f"Build {last_status}", err=True)
+                    typer.echo(f"{name} — {_vps_operation_label(last_status)}", err=True)
                 if row and check_build(row, operation):
                     result.update(ready=True, server=row)
                     break
                 time.sleep(min(3, max(0, end - time.monotonic())))
             if not result["ready"]:
-                raise VPSError(f"Timed out waiting for {operation}. Check dataplicity vps list before retrying.")
+                raise VPSError(f"Still waiting for {name}. Check dataplicity vps history {name} before retrying.")
         if state.json_output:
             _print_json(result)
         elif result["ready"]:
             typer.echo(f"{name} is running at {row['address']}.")
-            if current["catalogue"]["capabilities"].get("private_ssh_url"):
-                typer.echo(f"Connect with dataplicity ssh {name}")
+            if row.get("private_ssh") and current["catalogue"]["capabilities"].get("private_ssh_url"):
+                identity = " -i " + shlex.quote(str(public_key.expanduser().with_suffix(""))) if public_key.suffix == ".pub" and public_key.name != "id_ed25519.pub" else ""
+                typer.echo(f"Connect with dataplicity ssh {name}{identity}")
             else:
                 typer.echo("Private SSH is not enabled for this workspace.")
         else:
@@ -3674,13 +3736,9 @@ def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, time
     try:
         workspace = _vps_workspace(ctx, org)
         data = workspace.read()
-        matches = [row for row in data["servers"] if not row.get("kind")
-                   and row["state"] != "decommissioned" and target in (row["name"], row["id"])]
-        if len(matches) != 1:
-            raise VPSError("Select one VPS by name or UUID. Run dataplicity vps list.")
-        row = matches[0]
+        row = _vps_find(data, target)
         if not running(row):
-            raise VPSError("This VPS is not running with a confirmed private address.")
+            raise VPSError(f"{row['name']} is {row['state']}. Check dataplicity vps history {row['name']} for details.")
         url = data["catalogue"]["capabilities"].get("private_ssh_url")
         if not url or not row.get("private_ssh"):
             raise VPSError("Private SSH is unavailable for this VPS or account.")
@@ -3709,7 +3767,7 @@ def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, time
 @devices_app.command("ssh")
 def devices_ssh(
     ctx: typer.Context,
-    device_hash: Optional[str] = typer.Argument(None),
+    device_hash: Optional[str] = typer.Argument(None, metavar="[TARGET]", help="Device hash, VPS name or UUID"),
     org: Optional[str] = typer.Option(None, "--org", help="VPS organisation hash"),
     user: Optional[str] = typer.Option(None, "--user", "-u", help="SSH username"),
     remote_port: int = typer.Option(22, "--remote-port", help="Remote device SSH port"),
