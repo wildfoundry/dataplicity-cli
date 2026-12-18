@@ -244,3 +244,65 @@ def test_history_keeps_setup_retries_distinct_after_recovery(run):
         req.return_value = ok(dict(DATA, servers=[dict(SERVER, recent_operations=events)]))
         output = run("vps", "history", ID, "--org", ORG).output
         assert output.count("Retry Lens setup") == 2 and "Lens setup failed" in output
+
+
+def test_history_and_ssh_use_one_fresh_target_read_after_org_discovery(run):
+    profile = ok({"organisation": {"hash_id": ORG}})
+    disabled = ok(dict(DATA, servers=[dict(SERVER, private_ssh=False)]))
+    relay_down = ok(dict(DATA, catalogue=dict(CAT, capabilities={})))
+    with patch("dataplicity_cli.api.ApiClient.request", side_effect=[profile, ok(DATA), disabled, relay_down]) as api, \
+            patch('dataplicity_cli.cli.shutil.which', return_value='ssh'), \
+            patch("dataplicity_cli.cli._vps_session", new=AsyncMock()) as session:
+        result = run("--json", "vps", "history", "web-01")
+        assert result.exit_code == 0 and json.loads(result.output)["id"] == ID
+        assert api.call_args.kwargs["params"] == {"view": "servers", "target": "web-01"}
+        for expected in ("hasn't enabled private SSH", "relay is unavailable"):
+            result = run("ssh", ID)
+            assert result.exit_code == 1 and expected in result.output and "No SSH key was tried" in result.output
+            assert api.call_args.kwargs["params"] == {"view": "servers", "target": ID}
+        assert api.call_count == 4
+        session.assert_not_awaited()
+
+
+def test_org_hint_expires_and_does_not_cross_a_login(tmp_path):
+    path = tmp_path / "cli.json"
+    config = Config(auth_method="jwt", access_token="one")
+    config.save(path)
+    owner = config.capture_owner()
+    config.remember_vps_org(owner, ORG, 10)
+    assert config.vps_org_hint(owner, 309) == ORG
+    assert config.vps_org_hint(owner, 310) is None
+    assert config.vps_org_hint(owner, 9) is None
+    config.install_user_tokens("two", None)
+    config.save(path)
+    assert config.vps_org_hint(config.capture_owner(), 11) is None
+
+
+def test_target_read_shares_one_budget_across_busy_retries():
+    api = Mock()
+    api.request.return_value = ApiResponse(False, 409, {"detail": "The VPS workspace is busy. Try again."}, "")
+    with patch("dataplicity_cli.vps.time.monotonic", side_effect=[0, 12, 19]), \
+            patch("dataplicity_cli.vps.time.sleep") as pause, pytest.raises(VPSError, match="busy"):
+        Workspace(api, ORG).read(target=ID)
+    assert api.request.call_count == 2
+    assert api.request.call_args.kwargs["timeout"] == pytest.approx(7.6)
+    pause.assert_called_once_with(0.4)
+
+
+def test_auto_identity_requires_the_guest_fingerprint_and_respects_explicit_identity(run, tmp_path):
+    import hashlib
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(KEY.split()[1])).digest()).decode().rstrip("=")
+    private = tmp_path / ".ssh" / "id_ed25519_dataplicity"
+    private.parent.mkdir()
+    private.write_text("test-only")
+    private.with_suffix(".pub").write_text(KEY)
+    with patch("dataplicity_cli.api.ApiClient.request") as api, patch('pathlib.Path.home', return_value=tmp_path), \
+            patch("dataplicity_cli.cli.shutil.which", return_value="ssh"), \
+            patch("dataplicity_cli.cli._vps_session", new=AsyncMock(return_value=0)) as session:
+        for known, explicit, expected in [(["other"], [], None), ([fingerprint], [], str(private)),
+                                           ([fingerprint], ["-i", "alternate"], "alternate")]:
+            api.return_value = ok(dict(DATA, servers=[dict(SERVER, managed_ssh_key_fingerprints=known)]))
+            result = run("ssh", "web-01", "--org", ORG, *explicit)
+            assert result.exit_code == 0, (result.output, result.exception)
+            args = session.await_args.args[3]
+            assert (args[args.index("-i")+1] if "-i" in args else None) == expected

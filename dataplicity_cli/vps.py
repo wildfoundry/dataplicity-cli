@@ -69,7 +69,14 @@ class Workspace:
         # Gateway rolls back a busy workspace transaction before returning this
         # conflict. Keep the original placement digest, body and idempotency key.
         # Never retry a stale catalogue, transport error or ambiguous result.
+        targeted = method == "GET" and "target" in (kwargs.get("params") or {})
+        deadline = time.monotonic() + kwargs.get("timeout", 20)
         for delay in (0, 0.4, 1, 2):
+            if delay and targeted:
+                remaining = deadline - time.monotonic() - delay
+                if remaining < 1:
+                    break
+                kwargs["timeout"] = remaining
             if delay:
                 time.sleep(delay)
             response = self.api.request(method, path, **kwargs)
@@ -81,9 +88,10 @@ class Workspace:
                 break
         return response_data(response)
 
-    def read(self, timeout=20, *, inventory=False):
+    def read(self, timeout=20, *, inventory=False, target=None):
         data = self._request("GET", self.path + "workspace/", timeout=timeout,
-                             params={"view": "servers"} if inventory else None)
+                             params=({"view": "servers", "target": target} if target is not None
+                                     else {"view": "servers"} if inventory else None))
         if data["catalogue"]["organisation"] != self.org or not isinstance(data["servers"], list):
             raise VPSError("Unexpected VPS workspace. Check --org.")
         return data

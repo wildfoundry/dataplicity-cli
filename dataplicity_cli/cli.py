@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3427,7 +3427,7 @@ def devices_port_forward(
         _print_json(result)
 
 
-def _vps_workspace(ctx, organisation):
+def _vps_workspace(ctx, organisation, *, lookup=False):
     from .vps import Workspace, VPSError
     state = _ctx(ctx)
     if not _is_configured_for_auth(state.config) and sys.stdin.isatty() and not state.json_output:
@@ -3437,10 +3437,29 @@ def _vps_workspace(ctx, organisation):
     _require_auth(state)
     if state.config.auth_method != "jwt":
         raise VPSError("VPS requires a user login. Use dataplicity auth login or dataplicity auth sso.")
-    if not organisation:
-        profile = _extract_org_summary_from_profile(_load_user_profile_payload(state)) or {}
-        organisation = profile.get("hash_id", "")
-    return Workspace(state.api, organisation)
+    if organisation:
+        return Workspace(state.api, organisation)
+    owner = state.config.capture_owner()
+    hint = state.config.vps_org_hint(owner, time.time()) if lookup else None
+    if hint and re.fullmatch(r"[a-fA-F0-9]{64}", hint):
+        return Workspace(state.api, hint)
+    profile = _extract_org_summary_from_profile(_load_user_profile_payload(state)) or {}
+    workspace = Workspace(state.api, profile.get("hash_id", ""))
+    if lookup:
+        with suppress(OSError):
+            state.config.remember_vps_org(owner, workspace.org, time.time())
+    return workspace
+
+
+def _vps_lookup(ctx, org, target, *, history=False):
+    state = _ctx(ctx)
+    interactive = (not state.json_output and state.console.is_terminal and not state.console.is_dumb_terminal
+                   and _is_configured_for_auth(state.config))
+    message = "Loading VPS history…" if history else "Checking private SSH access…"
+    with state.console.status(message) if interactive else nullcontext():
+        workspace = _vps_workspace(ctx, org, lookup=True)
+        data = workspace.read(target=target)
+        return workspace, data, _vps_find(data, target, archived=history)
 
 
 def _vps_error(state, exc):
@@ -3536,7 +3555,7 @@ def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Opti
     from .vps import VPSError
     state = _ctx(ctx)
     try:
-        row = _vps_find(_vps_workspace(ctx, org).read(inventory=True), target, archived=True)
+        _, _, row = _vps_lookup(ctx, org, target, history=True)
         events = row.get("recent_operations", [])[:10]
         if state.json_output:
             _print_json({"id": row["id"], "name": row["name"], "recent_operations": events})
@@ -3668,7 +3687,7 @@ def vps_create(
             last_status = None
             end = time.monotonic() + timeout
             while time.monotonic() < end:
-                current = workspace.read(inventory=True, timeout=max(1, min(20, int(end - time.monotonic()))))
+                current = workspace.read(target=ident, timeout=max(1, min(20, int(end - time.monotonic()))))
                 row = next((s for s in current["servers"] if s["id"] == ident), None)
                 if row and not state.json_output and row.get("operation_state") != last_status:
                     last_status = row["operation_state"]
@@ -3792,24 +3811,44 @@ async def _vps_session(workspace, server, url, args, timeout):
                 await call("close", session=session)
 
 
+def _vps_matching_identity(row):
+    import base64
+    import hashlib
+    from .vps import public_key, VPSError
+
+    known = row.get("managed_ssh_key_fingerprints")
+    if isinstance(known, list) and known:
+        path = Path.home() / ".ssh" / "id_ed25519_dataplicity"
+        with suppress(VPSError, OSError):
+            blob = base64.b64decode(public_key(path.with_suffix(".pub")).split()[1])
+            fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+            if fingerprint in known and path.is_file():
+                return path
+    return None
+
+
 def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, timeout):
     from uuid import UUID
     from .vps import VPSError, running
     state = _ctx(ctx)
     try:
-        workspace = _vps_workspace(ctx, org)
-        data = workspace.read(inventory=True)
-        row = _vps_find(data, target)
+        workspace, data, row = _vps_lookup(ctx, org, target)
         if not running(row):
             raise VPSError(f"SSH needs a running server with a confirmed private address. Check dataplicity vps history {row['name']}.")
         url = data["catalogue"]["capabilities"].get("private_ssh_url")
-        if not url or not row.get("private_ssh"):
-            raise VPSError("Private SSH is unavailable for this VPS or account.")
+        if not row.get("private_ssh"):
+            raise VPSError(f"{row['name']} is running. Dataplicity hasn't enabled private SSH for this server "
+                           "and sign-in. No SSH key was tried. Ask your administrator to check relay access.")
+        if not url:
+            raise VPSError(f"{row['name']} is running. The private SSH relay is unavailable. "
+                           "No SSH key was tried. Try again shortly.")
         server = str(UUID(row["id"]))
         alias = f"vps-{server}.{workspace.org}.dataplicity"
         args = ["-o", f"HostKeyAlias={alias}", "-o", "CheckHostIP=no", "-o", "ControlPath=none",
                 "-o", "StrictHostKeyChecking=" + ("yes" if strict else "ask"),
                 "-o", "PreferredAuthentications=publickey", "-o", "ForwardAgent=no"]
+        if identity_file is None and user in (None, "vmadmin"):
+            identity_file = _vps_matching_identity(row)
         if identity_file:
             args.extend(["-i", str(identity_file.expanduser()), "-o", "IdentitiesOnly=yes"])
         args.extend(["-l", user or "vmadmin", "127.0.0.1"])
