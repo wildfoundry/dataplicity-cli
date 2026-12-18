@@ -125,3 +125,28 @@ def test_ssh_lease_denial_closes_relay():
         assert [c['mode'] for c in calls] == ['open', 'renew', 'renew', 'close']
         assert all(c['transport'] == 'ssh' and 'address' not in c for c in calls)
     asyncio.run(scenario())
+
+
+def test_only_retries_explicit_busy_rollbacks_with_identical_intent():
+    busy = ApiResponse(False, 409, {"detail": "The VPS workspace is busy. Try again."}, "")
+    api = Mock()
+    workspace = Workspace(api, ORG)
+    selection = next(builds(CAT))
+    api.request.side_effect = [busy, busy, ok({"id": ID})]
+    with patch("dataplicity_cli.vps.time.sleep") as sleep:
+        assert workspace.create(selection, "web", KEY, "once") == {"id": ID}
+        assert sleep.call_count == 2
+        assert api.request.call_args_list == [api.request.call_args] * 3
+        assert api.request.call_args.kwargs["headers"] == {"Idempotency-Key": "once"}
+        api.request.reset_mock()
+        api.request.side_effect = [busy] * 4
+        with pytest.raises(VPSError, match="busy"):
+            workspace.read()
+        assert api.request.call_count == 4
+    for error in (ApiResponse(False, 409, {"detail": "Availability changed."}, ""),
+                  ApiResponse(False, 0, None, ""), ApiResponse(False, 403, busy.data, "")):
+        api.request.reset_mock()
+        api.request.side_effect = [error]
+        with pytest.raises(VPSError):
+            workspace.create(selection, "web", KEY, "once")
+        api.request.assert_called_once()

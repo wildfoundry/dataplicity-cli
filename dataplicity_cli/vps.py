@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import re
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -64,8 +65,21 @@ class Workspace:
         self.org = org
         self.path = f"/api/vps/organisations/{org}/"
 
+    def _request(self, method, path, **kwargs):
+        # Gateway rolls back a busy workspace transaction before returning this
+        # conflict. Keep the original placement digest, body and idempotency key.
+        # Never retry a stale catalogue, transport error or ambiguous result.
+        for delay in (0, 0.4, 1, 2):
+            if delay:
+                time.sleep(delay)
+            response = self.api.request(method, path, **kwargs)
+            if (response.status_code != 409 or not isinstance(response.data, dict)
+                    or response.data.get("detail") != "The VPS workspace is busy. Try again."):
+                break
+        return response_data(response)
+
     def read(self, timeout=20):
-        data = response_data(self.api.request("GET", self.path + "workspace/", timeout=timeout))
+        data = self._request("GET", self.path + "workspace/", timeout=timeout)
         if data["catalogue"]["organisation"] != self.org or not isinstance(data["servers"], list):
             raise VPSError("Unexpected VPS workspace. Check --org.")
         return data
@@ -75,8 +89,8 @@ class Workspace:
             raise VPSError("Use up to 48 lowercase letters, digits or dashes, starting with a letter.")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id):
             raise VPSError("Invalid idempotency key.")
-        return response_data(self.api.request("POST", self.path + "servers/",
-            json_data=dict(selection, name=name, ssh_public_keys=[key]), headers={"Idempotency-Key": request_id}))
+        return self._request("POST", self.path + "servers/",
+            json_data=dict(selection, name=name, ssh_public_keys=[key]), headers={"Idempotency-Key": request_id})
 
     def channel(self, server, mode, **fields):
         path = self.path + f"servers/{UUID(server)}/recovery/"
