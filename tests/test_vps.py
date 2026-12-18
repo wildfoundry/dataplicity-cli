@@ -230,3 +230,17 @@ def test_setup_retry_is_limited_to_the_failed_lens_guest(run):
         assert req.call_args.args == ("POST", f"/api/vps/organisations/{ORG}/servers/{ID}/start/")
         assert req.call_args.kwargs["json_data"] == {"expected_revision": 1}
         assert req.call_args.kwargs["headers"] == {"Idempotency-Key": f"retry-lens-{ID}-1"}
+
+
+def test_history_keeps_setup_retries_distinct_after_recovery(run):
+    events = [dict(action="boot", state="applied", created_at="2026-07-01T03:00:00Z"),
+              dict(action="create", state="failed", created_at="2026-06-01T03:00:00Z")]
+    with patch("dataplicity_cli.api.ApiClient.request") as req:
+        req.return_value = ok(dict(DATA, servers=[dict(SERVER, recent_operations=events)]))
+        output = run("vps", "history", ID, "--org", ORG).output
+        assert "Retry Lens setup" in output and "Completed" in output
+        events[1]["error_code"] = "guest_lens_failed"
+        events.insert(0, dict(events[0], setup_retry=True))
+        req.return_value = ok(dict(DATA, servers=[dict(SERVER, recent_operations=events)]))
+        output = run("vps", "history", ID, "--org", ORG).output
+        assert output.count("Retry Lens setup") == 2 and "Lens setup failed" in output

@@ -3557,11 +3557,16 @@ def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Opti
         for index, event in enumerate(events):
             when = dt.datetime.fromisoformat(event["created_at"].replace("Z", "+00:00")).astimezone()
             action = actions.get(event["action"], event["action"].replace("_", " ").capitalize())
-            if (event["action"] == "boot" and row["state"] == "failed" and row.get("observed_revision") == 0):
+            # Older servers only allow a boot following a failed create to resume Lens.
+            previous = events[index + 1] if index + 1 < len(events) else {}
+            after_failure = previous.get("action") == "create" and previous.get("state") == "failed"
+            if event["action"] == "boot" and (event.get("setup_retry") or after_failure or
+                    (row["state"] == "failed" and row.get("observed_revision") == 0)):
                 action = "Retry Lens setup"
             status = _vps_operation_label(event["state"])
-            if index == 0 and event["state"] == "failed":
-                status = _vps_reason(row) or status
+            if event["state"] == "failed":
+                reason = event.get("error_code") or (row.get("operation_error") if index == 0 else None)
+                status = _vps_reason({"operation_error": reason}) or status
             table.add_row(when.strftime("%d %b %Y %H:%M:%S"), Text(action), status)
         state.console.print(table)
     except (VPSError, ValueError, TypeError, KeyError) as exc:
