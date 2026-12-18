@@ -81,8 +81,9 @@ class Workspace:
                 break
         return response_data(response)
 
-    def read(self, timeout=20):
-        data = self._request("GET", self.path + "workspace/", timeout=timeout)
+    def read(self, timeout=20, *, inventory=False):
+        data = self._request("GET", self.path + "workspace/", timeout=timeout,
+                             params={"view": "servers"} if inventory else None)
         if data["catalogue"]["organisation"] != self.org or not isinstance(data["servers"], list):
             raise VPSError("Unexpected VPS workspace. Check --org.")
         return data

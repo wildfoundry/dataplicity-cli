@@ -298,6 +298,10 @@ can pick up a request before the server is ready. If the CLI shows “Awaiting
 confirmation”, check history again before submitting another request. Use
 `dataplicity --json vps history web-01` for the original timestamps and statuses.
 
+If the guest is running but Lens setup failed, history shows when you can run
+`dataplicity vps retry-setup web-01`. This resumes setup on the existing guest.
+The private address becomes available once the host confirms setup.
+
 On a server enabled for private SSH, Dataplicity authorises the private connection
 and your local OpenSSH client authenticates to the guest as `vmadmin`. No Connector
 or public SSH port is required. Verify the guest host key on first connection.

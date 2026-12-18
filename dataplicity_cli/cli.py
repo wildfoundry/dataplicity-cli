@@ -3485,18 +3485,67 @@ def _vps_find(data, target, *, archived=False):
     return matches[0]
 
 
+def _vps_lens_retry(row):
+    return (row.get("state") == "failed" and row.get("operation_error") == "guest_lens_failed"
+            and row.get("observed_power") == "running" and row.get("observed_revision") == 0
+            and "boot" in row.get("actions", []))
+
+
+def _vps_state(row):
+    if row["state"] != "decommissioned" and row.get("observed_power") in ("running", "stopped"):
+        return row["observed_power"].capitalize()
+    if row["state"] == "failed" and row.get("observed_revision") == 0 and row.get("operation_state") in (
+            "queued", "claimed", "running", "accepted", "outcome-unknown", "outcome_unknown"):
+        return "Setup pending"
+    return row["state"].capitalize()
+
+
+def _vps_reason(row):
+    return {"guest_lens_failed": "Lens setup failed", "preflight_failed": "Host checks failed",
+            "vm_operation_failed": "Server operation failed", "resize_failure": "Resize failed",
+            "reboot_timeout": "Restart timed out"}.get(row.get("operation_error"))
+
+
+@vps_app.command("retry-setup")
+def vps_retry_setup(ctx: typer.Context, target: str, org: Optional[str] = typer.Option(None, "--org")) -> None:
+    """Retry Lens setup on the original running guest after a failed build."""
+    from .vps import VPSError
+    from uuid import UUID
+    state = _ctx(ctx)
+    try:
+        workspace = _vps_workspace(ctx, org)
+        row = _vps_find(workspace.read(inventory=True), target)
+        if not _vps_lens_retry(row):
+            raise VPSError("This server is not eligible for a Lens setup retry. Check its history.")
+        server = UUID(row["id"])
+        revision = row["desired_revision"]
+        result = workspace._request("POST", workspace.path + f"servers/{server}/start/",
+            json_data={"expected_revision": revision},
+            headers={"Idempotency-Key": f"retry-lens-{server}-{revision}"})
+        if state.json_output:
+            _print_json(result)
+        else:
+            typer.echo(f"Retry requested for the existing guest. Check dataplicity vps history {row['name']}.")
+    except (VPSError, ValueError, TypeError, KeyError) as exc:
+        _vps_error(state, exc)
+
+
 @vps_app.command("history")
 def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Option(None, "--org")) -> None:
     """Show up to 10 recent operations for a VPS name or UUID, newest first."""
     from .vps import VPSError
     state = _ctx(ctx)
     try:
-        row = _vps_find(_vps_workspace(ctx, org).read(), target, archived=True)
+        row = _vps_find(_vps_workspace(ctx, org).read(inventory=True), target, archived=True)
         events = row.get("recent_operations", [])[:10]
         if state.json_output:
             _print_json({"id": row["id"], "name": row["name"], "recent_operations": events})
             return
-        typer.echo(f"{row['name']} — {row['state'].capitalize()}")
+        typer.echo(f"{row['name']} — {_vps_state(row)}")
+        if row.get("observed_power") == "running" and not row.get("network_attached"):
+            typer.echo("Waiting for the host to confirm setup and the private address.")
+        if _vps_lens_retry(row):
+            typer.echo(f"The guest is running. Retry setup with dataplicity vps retry-setup {row['name']}")
         if not events:
             typer.echo("No recent operations to show.")
             return
@@ -3505,10 +3554,15 @@ def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Opti
                    "decommission": "Retire server", "backup": "Back up", "restore": "Restore backup",
                    "resize": "Resize", "replace_ssh_key": "Replace SSH key"}
         table = Table("Requested (local time)", "Action", "Status")
-        for event in events:
+        for index, event in enumerate(events):
             when = dt.datetime.fromisoformat(event["created_at"].replace("Z", "+00:00")).astimezone()
             action = actions.get(event["action"], event["action"].replace("_", " ").capitalize())
-            table.add_row(when.strftime("%d %b %Y %H:%M:%S"), Text(action), _vps_operation_label(event["state"]))
+            if (event["action"] == "boot" and row["state"] == "failed" and row.get("observed_revision") == 0):
+                action = "Retry Lens setup"
+            status = _vps_operation_label(event["state"])
+            if index == 0 and event["state"] == "failed":
+                status = _vps_reason(row) or status
+            table.add_row(when.strftime("%d %b %Y %H:%M:%S"), Text(action), status)
         state.console.print(table)
     except (VPSError, ValueError, TypeError, KeyError) as exc:
         _vps_error(state, exc)
@@ -3520,7 +3574,7 @@ def vps_list(ctx: typer.Context, org: Optional[str] = typer.Option(None, "--org"
     from .vps import VPSError
     state = _ctx(ctx)
     try:
-        data = _vps_workspace(ctx, org).read()
+        data = _vps_workspace(ctx, org).read(inventory=True)
         servers = [s for s in data["servers"] if not s.get("kind") and not s.get("operator")]
         if state.json_output:
             _print_json({"servers": servers})
@@ -3533,7 +3587,9 @@ def vps_list(ctx: typer.Context, org: Optional[str] = typer.Option(None, "--org"
             columns["id"] = "ID"
         table = Table(*columns.values())
         for server in servers:
-            display = dict(server, state=server["state"].capitalize(), operation_state=_vps_operation_label(server.get("operation_state")))
+            display = dict(server, state=_vps_state(server), operation_state=_vps_operation_label(server.get("operation_state")))
+            if server.get("operation_state") == "failed" and _vps_reason(server):
+                display["operation_state"] = _vps_reason(server)
             table.add_row(*(Text(str(display.get(k) or "-")) for k in columns))
         state.console.print(table)
     except (VPSError, ValueError, TypeError, KeyError) as exc:
@@ -3607,11 +3663,13 @@ def vps_create(
             last_status = None
             end = time.monotonic() + timeout
             while time.monotonic() < end:
-                current = workspace.read(timeout=max(1, min(20, int(end - time.monotonic()))))
+                current = workspace.read(inventory=True, timeout=max(1, min(20, int(end - time.monotonic()))))
                 row = next((s for s in current["servers"] if s["id"] == ident), None)
                 if row and not state.json_output and row.get("operation_state") != last_status:
                     last_status = row["operation_state"]
                     typer.echo(f"{name} — {_vps_operation_label(last_status)}", err=True)
+                if row and row.get("operation_id") == operation and _vps_reason(row):
+                    raise VPSError(f"{_vps_reason(row)}. Check dataplicity vps history {name}.")
                 if row and check_build(row, operation):
                     result.update(ready=True, server=row)
                     break
@@ -3735,10 +3793,10 @@ def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, time
     state = _ctx(ctx)
     try:
         workspace = _vps_workspace(ctx, org)
-        data = workspace.read()
+        data = workspace.read(inventory=True)
         row = _vps_find(data, target)
         if not running(row):
-            raise VPSError(f"{row['name']} is {row['state']}. Check dataplicity vps history {row['name']} for details.")
+            raise VPSError(f"SSH needs a running server with a confirmed private address. Check dataplicity vps history {row['name']}.")
         url = data["catalogue"]["capabilities"].get("private_ssh_url")
         if not url or not row.get("private_ssh"):
             raise VPSError("Private SSH is unavailable for this VPS or account.")

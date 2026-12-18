@@ -210,3 +210,23 @@ def test_readable_build_choice(run):
     with patch("dataplicity_cli.api.ApiClient.request", return_value=ok(dict(DATA, catalogue=cat))):
         result = run("vps", "options", "--org", ORG)
         assert "Ubuntu 26.04" in result.output and "2 GiB RAM" in result.output and NET not in result.output
+
+
+def test_setup_retry_is_limited_to_the_failed_lens_guest(run):
+    failed = dict(SERVER, state="failed", operation_state="failed", operation_error="guest_lens_failed",
+                  actions=["boot"], observed_power="running", observed_revision=0, desired_revision=1,
+                  recent_operations=[dict(action="create", state="failed", created_at="2026-05-01T00:00:00Z")])
+    data = dict(DATA, servers=[failed])
+    with patch("dataplicity_cli.api.ApiClient.request", return_value=ok(data)) as req:
+        assert "Lens setup failed" in run("vps", "list", "--org", ORG).output
+        assert "retry-setup web-01" in run("vps", "history", ID, "--org", ORG).output
+        for change in (dict(actions=[]), dict(observed_power="unknown"), dict(operation_error="other"),
+                       dict(state="running"), dict(observed_revision=1)):
+            req.return_value = ok(dict(DATA, servers=[dict(failed, **change)]))
+            assert run("vps", "retry-setup", ID, "--org", ORG).exit_code == 1
+        assert all(c.args[0] == "GET" for c in req.call_args_list)
+        req.side_effect = [ok(data), ok(dict(id=ID, operation_id="retry"))]
+        assert run("vps", "retry-setup", ID, "--org", ORG).exit_code == 0
+        assert req.call_args.args == ("POST", f"/api/vps/organisations/{ORG}/servers/{ID}/start/")
+        assert req.call_args.kwargs["json_data"] == {"expected_revision": 1}
+        assert req.call_args.kwargs["headers"] == {"Idempotency-Key": f"retry-lens-{ID}-1"}
