@@ -3543,10 +3543,14 @@ def vps_create(
         if not state.json_output:
             typer.echo(f"Accepted operation {operation} for {ident}", err=True)
         if wait:
+            last_status = None
             end = time.monotonic() + timeout
             while time.monotonic() < end:
                 current = workspace.read(timeout=max(1, min(20, int(end - time.monotonic()))))
                 row = next((s for s in current["servers"] if s["id"] == ident), None)
+                if row and not state.json_output and row.get("operation_state") != last_status:
+                    last_status = row["operation_state"]
+                    typer.echo(f"Build {last_status}", err=True)
                 if row and check_build(row, operation):
                     result.update(ready=True, server=row)
                     break

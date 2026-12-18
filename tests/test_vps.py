@@ -150,3 +150,16 @@ def test_only_retries_explicit_busy_rollbacks_with_identical_intent():
         with pytest.raises(VPSError):
             workspace.create(selection, "web", KEY, "once")
         api.request.assert_called_once()
+
+
+def test_identity_busy_can_resume_status_checks_but_never_reposts_create():
+    busy = ApiResponse(False, 503, {"detail": "Account identity state is busy. Retry this operation."}, "")
+    api = Mock()
+    workspace = Workspace(api, ORG)
+    api.request.side_effect = [busy, ok(DATA), busy]
+    with patch("dataplicity_cli.vps.time.sleep") as sleep:
+        assert workspace.read() == DATA
+        with pytest.raises(VPSError, match="identity state"):
+            workspace.create(next(builds(CAT)), "web", KEY, "once")
+        sleep.assert_called_once()
+    assert [call.args[0] for call in api.request.call_args_list] == ["GET", "GET", "POST"]

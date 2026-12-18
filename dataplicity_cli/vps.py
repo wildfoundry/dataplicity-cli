@@ -73,8 +73,11 @@ class Workspace:
             if delay:
                 time.sleep(delay)
             response = self.api.request(method, path, **kwargs)
-            if (response.status_code != 409 or not isinstance(response.data, dict)
-                    or response.data.get("detail") != "The VPS workspace is busy. Try again."):
+            detail = response.data.get("detail") if isinstance(response.data, dict) else None
+            workspace_busy = response.status_code == 409 and detail == "The VPS workspace is busy. Try again."
+            read_busy = (method == "GET" and response.status_code == 503
+                         and detail == "Account identity state is busy. Retry this operation.")
+            if not (workspace_busy or read_busy):
                 break
         return response_data(response)
 
