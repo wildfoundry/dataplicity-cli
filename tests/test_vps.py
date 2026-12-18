@@ -1,0 +1,127 @@
+import asyncio
+import base64
+import json
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
+
+import pytest
+from typer.testing import CliRunner
+
+from dataplicity_cli.api import ApiResponse
+from dataplicity_cli.cli import app, _vps_session
+from dataplicity_cli.config import Config
+from dataplicity_cli.vps import Workspace, VPSError, builds, check_build, public_key, response_data
+
+
+ORG = 'f' * 64
+ID = str(uuid4())
+NET = str(uuid4())
+KEY = 'ssh-ed25519 ' + base64.b64encode(b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(range(32))).decode()
+SIZE = dict(available=True, id='small', region_id='region', network_ids=[NET], template_ids=['linux'], image_ids=['ubuntu'])
+CAT = dict(organisation=ORG, digest='a'*64, capabilities=dict(create=True, paste_ssh_key=True,
+    private_ssh_url='wss://router.example.org/m2m/'), templates=[dict(id='linux', kind='server')],
+    networks=[dict(name='test', id=NET, region_id='region', region_name='Region', status='ready',
+                   revision=4, environment='development')], sizes=[SIZE])
+SERVER = dict(name='web-01', id=ID, state='running', operation_id='op', operation_state='applied',
+              address='10.0.0.22', network_attached=True, desired_revision=1, observed_revision=1, private_ssh=True)
+DATA = dict(catalogue=CAT, servers=[SERVER])
+
+
+def ok(data):
+    return ApiResponse(True, 200, data, '')
+
+
+@pytest.fixture
+def run(tmp_path):
+    cfg = tmp_path / 'cli.json'
+    Config(auth_method='jwt', access_token='fake').save(cfg)
+    return lambda *args: CliRunner().invoke(app, ['--config', str(cfg), *args])
+
+
+def test_create_using_exact_placement_and_public_key(run, tmp_path):
+    pub = tmp_path / 'key.pub'
+    pub.write_text(KEY + ' laptop\n')
+    with patch('dataplicity_cli.api.ApiClient.request', side_effect=[
+            ok(DATA), ok(dict(id=ID, operation_id='op', duplicate=False)), ok(DATA)]) as send:
+        result = run('--json', 'vps', 'create', 'web-01', '--org', ORG, '--network', 'test', '--size', 'small',
+                     '--public-key', str(pub), '--idempotency-key', 'request-1')
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.output)['ready']
+    call = send.call_args_list[1]
+    assert call.args == ('POST', f'/api/vps/organisations/{ORG}/servers/')
+    assert call.kwargs['headers'] == {'Idempotency-Key': 'request-1'}
+    assert call.kwargs['json_data'] == dict(name='web-01', ssh_public_keys=[KEY], region_id='region', network_id=NET,
+        environment='development', expected_network_revision=4, image='ubuntu', template='linux',
+        instance_class='small', catalogue_digest='a'*64)
+
+
+def test_checks_and_rejections(run, tmp_path):
+    path = tmp_path / 'key'
+    with pytest.raises(VPSError):
+        public_key(path)
+    for text in ['-----BEGIN OPENSSH PRIVATE KEY-----', KEY + '\n' + KEY, 'ssh-ed25519 ' + 'a'*68]:
+        path.write_text(text)
+        with pytest.raises(VPSError):
+            public_key(path)
+    assert list(builds(dict(CAT, sizes=[dict(SIZE, available=False), dict(SIZE, runner_registration={}),
+                dict(SIZE, network_ids=['foreign']), dict(SIZE, region_id='other')]))) == []
+    with pytest.raises(VPSError):
+        Workspace(None, '../other')
+    workspace = Workspace(Mock(), ORG)
+    workspace.api.request.return_value = ok(dict(DATA, catalogue=dict(CAT, organisation='foreign')))
+    with pytest.raises(VPSError):
+        workspace.read()
+    for name, key in [('bad/name', 'ok'), ('good', 'bad\nkey')]:
+        with pytest.raises(VPSError):
+            workspace.create({}, name, KEY, key)
+    for response in [ApiResponse(False, 403, {}, ''), ApiResponse(False, 409, dict(detail='Busy'), '')]:
+        with pytest.raises(VPSError):
+            response_data(response)
+    for updates in [dict(operation_id='other'), dict(operation_state='failed')]:
+        with pytest.raises(VPSError):
+            check_build(dict(SERVER, **updates), 'op')
+    assert not check_build(dict(SERVER, state='pending'), 'op')
+    assert not check_build(dict(SERVER, observed_revision=0), 'op')
+    assert not check_build(dict(SERVER, operation_state='accepted'), 'op')
+    with patch('dataplicity_cli.api.ApiClient.request', return_value=ApiResponse(False, 404, {}, '')) as req:
+        result = run('--json', 'vps', 'list', '--org', ORG)
+        assert result.exit_code == 1 and not json.loads(result.output)['ok']
+        req.assert_called_once()
+
+
+def test_ssh_name_binds_vm_identity_and_preserves_device_route(run):
+    with patch('dataplicity_cli.api.ApiClient.request', side_effect=[
+            ok({'organisation': {'hash_id': ORG}}), ok(DATA)]), \
+            patch('dataplicity_cli.cli.shutil.which', return_value='ssh'), \
+            patch('dataplicity_cli.cli._vps_session', new=AsyncMock(return_value=0)) as session:
+        result = run('ssh', 'web-01')
+        assert result.exit_code == 0, (result.output, result.exception)
+        args = session.await_args.args
+        assert args[1] == ID and 'vmadmin' in args[3]
+        assert f'HostKeyAlias=vps-{ID}.{ORG}.dataplicity' in args[3]
+        assert 'StrictHostKeyChecking=ask' in args[3]
+    with patch('dataplicity_cli.cli._resolve_local_port', return_value=2022), patch('dataplicity_cli.cli._resolve_m2m_url', side_effect=RuntimeError('legacy')) as legacy, \
+            patch('dataplicity_cli.cli.shutil.which', return_value='ssh'):
+        assert run('ssh', ORG).exit_code == 1
+        legacy.assert_awaited_once()
+
+
+def test_ssh_lease_denial_closes_relay():
+    async def scenario():
+        workspace = Workspace(Mock(), ORG)
+        workspace.api.config.install_id = 'install'
+        workspace.api.request.side_effect = [ok(dict(session='sid')), ok(dict(port=9, session='sid', lease_seconds=.03)),
+            ApiResponse(False, 403, {}, ''), ok({})]
+        client = AsyncMock()
+        client.wait_for_binding.return_value = ('identity', 'challenge')
+        async def native(*args):
+            await asyncio.sleep(10)
+        with patch('dataplicity_cli.tunnel_transport.TunnelM2MClient', return_value=client), \
+                patch('dataplicity_cli.cli._vps_native_ssh', side_effect=native):
+            with pytest.raises(VPSError, match='permission'):
+                await _vps_session(workspace, ID, 'wss://router.example.org/m2m/', [], 4)
+        client.close.assert_awaited_once()
+        calls = [item.kwargs['json_data'] for item in workspace.api.request.call_args_list]
+        assert [c['mode'] for c in calls] == ['open', 'renew', 'renew', 'close']
+        assert all(c['transport'] == 'ssh' and 'address' not in c for c in calls)
+    asyncio.run(scenario())

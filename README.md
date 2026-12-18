@@ -275,6 +275,30 @@ Install shell completion:
 dataplicity --install-completion
 ```
 
+## Private VPS access (internal preview)
+
+Sign in with your usual Dataplicity account. For an SSO organisation, run
+`dataplicity auth sso`. The available builds depend on your organisation,
+permissions and capacity.
+
+```sh
+dataplicity vps options
+dataplicity vps create web-01 --public-key ~/.ssh/id_ed25519.pub
+dataplicity vps list
+dataplicity ssh web-01
+```
+
+Creation sends only your Ed25519 public key. If several builds match, choose
+one at the prompt. The CLI waits for the server to report a running state.
+If the wait times out, check `dataplicity vps list` before submitting another build.
+
+On a server enabled for private SSH, Dataplicity authorises the private connection
+and your local OpenSSH client authenticates to the guest as `vmadmin`. No Connector
+or public SSH port is required. Verify the guest host key on first connection.
+Use `dataplicity ssh user@web-01 -i ~/.ssh/my_key` for a different account or
+identity. You can also use the server UUID. Sessions expire after at most 15
+minutes. Run the same command to reconnect.
+
 ## Shortcuts for Tailscale users
 
 | Familiar command | Dataplicity shortcut |
