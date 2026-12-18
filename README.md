@@ -275,6 +275,46 @@ Install shell completion:
 dataplicity --install-completion
 ```
 
+## Private VPS access (internal preview)
+
+Sign in with your usual Dataplicity account. For an SSO organisation, run
+`dataplicity auth sso`. The available builds depend on your organisation,
+permissions and capacity.
+
+```sh
+dataplicity vps options
+dataplicity vps create web-01 --public-key ~/.ssh/id_ed25519.pub
+dataplicity vps list
+dataplicity vps history web-01
+dataplicity ssh web-01
+```
+
+Creation sends only your Ed25519 public key. If several builds match, choose
+one at the prompt. The CLI waits for the server to report a running state.
+If the wait times out, check `dataplicity vps list` before submitting another build.
+
+History and SSH request one server at a time. The CLI remembers the signed-in
+organisation identifier for five minutes within that login. The service checks
+access on every request. Pass `--org HASH` to select the organisation explicitly.
+
+History shows up to ten recent operations in local time, newest first. A host
+can pick up a request before the server is ready. If the CLI shows “Awaiting
+confirmation”, check history again before submitting another request. Use
+`dataplicity --json vps history web-01` for the original timestamps and statuses.
+
+If the guest is running but Lens setup failed, history shows when you can run
+`dataplicity vps retry-setup web-01`. This resumes setup on the existing guest.
+The private address becomes available once the host confirms setup.
+
+On a server enabled for private SSH, Dataplicity authorises the private connection
+and your local OpenSSH client authenticates to the guest as `vmadmin`. No Connector
+or public SSH port is required. Verify the guest host key on first connection.
+For the default account, the CLI selects `~/.ssh/id_ed25519_dataplicity` when
+the adjacent public key matches a managed fingerprint on the VPS.
+Use `dataplicity ssh user@web-01 -i ~/.ssh/my_key` for a different account or
+identity. You can also use the server UUID. Sessions expire after at most 15
+minutes. Run the same command to reconnect.
+
 ## Shortcuts for Tailscale users
 
 | Familiar command | Dataplicity shortcut |

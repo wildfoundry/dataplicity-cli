@@ -252,6 +252,21 @@ class Config:
             self._adopt(record)
             return before != self._credential_state()
 
+    def vps_org_hint(self, owner, now):
+        # Routing only. Gateway rechecks this organisation and every grant on
+        # each request. No inventory, permissions or relay URLs are cached.
+        hint = self._extra.get("vps_org_hint")
+        if (isinstance(hint, dict) and hint.get("session") == owner.identity
+                and isinstance(hint.get("at"), (int, float)) and 0 <= now - hint["at"] < 300
+                and isinstance(hint.get("org"), str)):
+            return hint["org"]
+        return None
+
+    def remember_vps_org(self, owner, org, now):
+        with self._owned_record(owner) as record:
+            record._extra["vps_org_hint"] = {"session": owner.identity, "at": now, "org": org}
+            self._persist_owned(record)
+
     def claim_refresh(self, owner):
         with self._owned_record(owner) as record:
             if record.auth_method != "jwt" or not isinstance(record.refresh_token, str) or not record.refresh_token:
