@@ -69,7 +69,8 @@ class Workspace:
         # Gateway rolls back a busy workspace transaction before returning this
         # conflict. Keep the original placement digest, body and idempotency key.
         # Never retry a stale catalogue, transport error or ambiguous result.
-        targeted = method == "GET" and "target" in (kwargs.get("params") or {})
+        renewal = method == "POST" and path.endswith("/recovery/") and kwargs["json_data"]["mode"] == "renew"
+        targeted = renewal or (method == "GET" and "target" in (kwargs.get("params") or {}))
         deadline = time.monotonic() + kwargs.get("timeout", 20)
         for delay in (0, 0.4, 1, 2):
             if delay and targeted:
@@ -82,13 +83,13 @@ class Workspace:
             response = self.api.request(method, path, **kwargs)
             detail = response.data.get("detail") if isinstance(response.data, dict) else None
             workspace_busy = response.status_code == 409 and detail == "The VPS workspace is busy. Try again."
-            read_busy = (method == "GET" and response.status_code == 503
+            read_busy = ((renewal or method == "GET") and response.status_code == 503
                          and detail == "Account identity state is busy. Retry this operation.")
             if not (workspace_busy or read_busy):
                 break
         return response_data(response)
 
-    def read(self, timeout=20, *, inventory=False, target=None):
+    def read(self, timeout=45, *, inventory=False, target=None):
         data = self._request("GET", self.path + "workspace/", timeout=timeout,
                              params=({"view": "servers", "target": target} if target is not None
                                      else {"view": "servers"} if inventory else None))
@@ -101,11 +102,19 @@ class Workspace:
             raise VPSError("Use up to 48 lowercase letters, digits or dashes, starting with a letter.")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id):
             raise VPSError("Invalid idempotency key.")
+        # Creation authority ends with the initiating access token. Give the
+        # host time to claim the build even after a long catalogue request.
+        self.api.ensure_fresh_access_token(skew_seconds=180)
         return self._request("POST", self.path + "servers/",
             json_data=dict(selection, name=name, ssh_public_keys=[key]), headers={"Idempotency-Key": request_id})
 
     def channel(self, server, mode, **fields):
         path = self.path + f"servers/{UUID(server)}/recovery/"
+        if mode == "renew":
+            # A renewal may retry a known rollback within its existing budget.
+            # Never repeat an open or close, or extend a denied lease.
+            return self._request("POST", path, timeout=8,
+                json_data=dict(mode=mode, transport="ssh", **fields))
         return response_data(self.api.request("POST", path, timeout=8,
             json_data=dict(mode=mode, transport="ssh", **fields)))
 

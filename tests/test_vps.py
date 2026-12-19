@@ -283,7 +283,7 @@ def test_target_read_shares_one_budget_across_busy_retries():
     api.request.return_value = ApiResponse(False, 409, {"detail": "The VPS workspace is busy. Try again."}, "")
     with patch("dataplicity_cli.vps.time.monotonic", side_effect=[0, 12, 19]), \
             patch("dataplicity_cli.vps.time.sleep") as pause, pytest.raises(VPSError, match="busy"):
-        Workspace(api, ORG).read(target=ID)
+        Workspace(api, ORG).read(timeout=20, target=ID)
     assert api.request.call_count == 2
     assert api.request.call_args.kwargs["timeout"] == pytest.approx(7.6)
     pause.assert_called_once_with(0.4)
@@ -306,3 +306,36 @@ def test_auto_identity_requires_the_guest_fingerprint_and_respects_explicit_iden
             assert result.exit_code == 0, (result.output, result.exception)
             args = session.await_args.args[3]
             assert (args[args.index("-i")+1] if "-i" in args else None) == expected
+
+
+def test_ssh_renewal_only_retries_known_conflicts_within_one_budget():
+    api = Mock()
+    w = Workspace(api, ORG)
+    busy = ApiResponse(False, 503, {"detail": "Account identity state is busy. Retry this operation."}, "")
+    conflict = ApiResponse(False, 409, {"detail": "The VPS workspace is busy. Try again."}, "")
+    api.request.side_effect = [busy, conflict, ok({"session": "s", "port": 23})]
+    with patch("dataplicity_cli.vps.time.sleep"), patch("dataplicity_cli.vps.time.monotonic", side_effect=[0, 1, 3]):
+        assert w.channel(ID, "renew", session="s")["port"] == 23
+    assert [item.kwargs["timeout"] for item in api.request.call_args_list] == [8, 6.6, 4]
+    for item in api.request.call_args_list:
+        assert item.kwargs["json_data"] == dict(session="s", mode="renew", transport="ssh")
+    for mode, failure in [("open", busy), ("close", conflict), ("renew", ApiResponse(False, 403, {}, "")),
+                          ("renew", ApiResponse(False, 0, None, ""))]:
+        api.request.reset_mock()
+        api.request.side_effect = [failure]
+        with pytest.raises(VPSError):
+            w.channel(ID, mode)
+        api.request.assert_called_once()
+
+
+def test_ssh_and_build_refresh_short_tokens_before_admission(run):
+    api = Mock()
+    api.request.return_value = ok({"id": ID})
+    Workspace(api, ORG).create(next(builds(CAT)), "web", KEY, "once")
+    api.ensure_fresh_access_token.assert_called_once_with(skew_seconds=180)
+    with patch("dataplicity_cli.api.ApiClient.request", return_value=ok(DATA)), \
+            patch("dataplicity_cli.cli.shutil.which", return_value="ssh"), \
+            patch("dataplicity_cli.api.ApiClient.ensure_fresh_access_token") as refresh, \
+            patch("dataplicity_cli.cli._vps_session", new=AsyncMock(return_value=0)):
+        assert run("ssh", ID, "--org", ORG).exit_code == 0
+        refresh.assert_called_once_with(skew_seconds=240)
