@@ -3854,6 +3854,8 @@ def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, time
         args.extend(["-l", user or "vmadmin", "127.0.0.1"])
         if remote_command:
             args.append(remote_command)
+        # The session cannot outlive the access token presented on open.
+        workspace.api.ensure_fresh_access_token(skew_seconds=240)
         raise typer.Exit(asyncio.run(_vps_session(workspace, server, url, args, timeout)))
     except VPSError as exc:
         _vps_error(state, exc)
