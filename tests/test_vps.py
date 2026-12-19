@@ -316,7 +316,7 @@ def test_ssh_renewal_only_retries_known_conflicts_within_one_budget():
     api.request.side_effect = [busy, conflict, ok({"session": "s", "port": 23})]
     with patch("dataplicity_cli.vps.time.sleep"), patch("dataplicity_cli.vps.time.monotonic", side_effect=[0, 1, 3]):
         assert w.channel(ID, "renew", session="s")["port"] == 23
-    assert [item.kwargs["timeout"] for item in api.request.call_args_list] == [8, 6.6, 4]
+    assert [item.kwargs["timeout"] for item in api.request.call_args_list] == [25, 23.6, 21]
     for item in api.request.call_args_list:
         assert item.kwargs["json_data"] == dict(session="s", mode="renew", transport="ssh")
     for mode, failure in [("open", busy), ("close", conflict), ("renew", ApiResponse(False, 403, {}, "")),
@@ -326,6 +326,7 @@ def test_ssh_renewal_only_retries_known_conflicts_within_one_budget():
         with pytest.raises(VPSError):
             w.channel(ID, mode)
         api.request.assert_called_once()
+        assert api.request.call_args.kwargs["timeout"] == (8 if mode == "close" else 25)
 
 
 def test_ssh_and_build_refresh_short_tokens_before_admission(run):
