@@ -1,0 +1,124 @@
+"""Internal VPS workspace. Placement and permissions always come from Gateway."""
+from __future__ import annotations
+
+import base64
+import re
+import time
+from pathlib import Path
+from uuid import UUID
+
+
+class VPSError(RuntimeError):
+    pass
+
+
+def public_key(path: Path) -> str:
+    try:
+        with path.expanduser().open("rb") as source:
+            raw = source.read(4097).strip()
+    except OSError:
+        raise VPSError(f"Could not read {path}. Supply an Ed25519 .pub file with --public-key.") from None
+    fields = raw.split(maxsplit=2)
+    if (len(raw) <= 4096 and len(fields) >= 2 and fields[0] == b"ssh-ed25519"
+            and b"\n" not in raw and b"\r" not in raw and b"PRIVATE KEY" not in raw
+            and re.fullmatch(rb"[A-Za-z0-9+/]{68}", fields[1])
+            and base64.b64decode(fields[1]).startswith(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")):
+        return "ssh-ed25519 " + fields[1].decode("ascii")
+    raise VPSError("Supply one Ed25519 public key (.pub). Never submit a private key.")
+
+
+def builds(catalogue):
+    networks = {n["id"]: n for n in catalogue["networks"] if n["status"] == "ready"}
+    templates = {t["id"] for t in catalogue["templates"] if t["kind"] == "server"}
+    for size in catalogue["sizes"]:
+        if size["available"] is not True or "runner_registration" in size:
+            continue
+        # The API returns one exact placement tuple per catalogue row.
+        network_id, = size["network_ids"]
+        template, = size["template_ids"]
+        image, = size["image_ids"]
+        net = networks.get(network_id)
+        if not net or net["region_id"] != size["region_id"] or template not in templates:
+            continue
+        yield dict(network_id=network_id, region_id=net["region_id"], environment=net["environment"],
+                   expected_network_revision=net["revision"], template=template, image=image,
+                   instance_class=size["id"], catalogue_digest=catalogue["digest"])
+
+
+def response_data(response):
+    if not response.ok or not isinstance(response.data, dict):
+        detail = response.data.get("detail") if isinstance(response.data, dict) else None
+        raise VPSError(detail if isinstance(detail, str) else {
+            401: "Sign in again with dataplicity auth login or dataplicity auth sso.",
+            403: "VPS permission denied. Check your organisation and access grant.",
+            404: "VPS access is unavailable for this organisation or environment.",
+            409: "Availability changed. Refresh with dataplicity vps options.",
+        }.get(response.status_code, "VPS request failed. Check your connection and workspace."))
+    return response.data
+
+
+class Workspace:
+    def __init__(self, api, org):
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", org):
+            raise VPSError("Select the organisation with --org HASH.")
+        self.api = api
+        self.org = org
+        self.path = f"/api/vps/organisations/{org}/"
+
+    def _request(self, method, path, **kwargs):
+        # Gateway rolls back a busy workspace transaction before returning this
+        # conflict. Keep the original placement digest, body and idempotency key.
+        # Never retry a stale catalogue, transport error or ambiguous result.
+        targeted = method == "GET" and "target" in (kwargs.get("params") or {})
+        deadline = time.monotonic() + kwargs.get("timeout", 20)
+        for delay in (0, 0.4, 1, 2):
+            if delay and targeted:
+                remaining = deadline - time.monotonic() - delay
+                if remaining < 1:
+                    break
+                kwargs["timeout"] = remaining
+            if delay:
+                time.sleep(delay)
+            response = self.api.request(method, path, **kwargs)
+            detail = response.data.get("detail") if isinstance(response.data, dict) else None
+            workspace_busy = response.status_code == 409 and detail == "The VPS workspace is busy. Try again."
+            read_busy = (method == "GET" and response.status_code == 503
+                         and detail == "Account identity state is busy. Retry this operation.")
+            if not (workspace_busy or read_busy):
+                break
+        return response_data(response)
+
+    def read(self, timeout=20, *, inventory=False, target=None):
+        data = self._request("GET", self.path + "workspace/", timeout=timeout,
+                             params=({"view": "servers", "target": target} if target is not None
+                                     else {"view": "servers"} if inventory else None))
+        if data["catalogue"]["organisation"] != self.org or not isinstance(data["servers"], list):
+            raise VPSError("Unexpected VPS workspace. Check --org.")
+        return data
+
+    def create(self, selection, name, key, request_id):
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", name):
+            raise VPSError("Use up to 48 lowercase letters, digits or dashes, starting with a letter.")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id):
+            raise VPSError("Invalid idempotency key.")
+        return self._request("POST", self.path + "servers/",
+            json_data=dict(selection, name=name, ssh_public_keys=[key]), headers={"Idempotency-Key": request_id})
+
+    def channel(self, server, mode, **fields):
+        path = self.path + f"servers/{UUID(server)}/recovery/"
+        return response_data(self.api.request("POST", path, timeout=8,
+            json_data=dict(mode=mode, transport="ssh", **fields)))
+
+
+def running(row):
+    return (row.get("state") == "running" and row.get("network_attached") is True
+            and bool(row.get("address")) and row.get("observed_revision") == row["desired_revision"])
+
+
+def check_build(row, operation):
+    if row.get("operation_id") != operation:
+        raise VPSError("The VPS operation changed. Check dataplicity vps list.")
+    status = row.get("operation_state")
+    if status in ("failed", "cancelled", "expired") or row["state"] in ("unavailable", "failed"):
+        raise VPSError(f"Build {operation} failed ({row.get('operation_error') or status}).")
+    return status in ("applied", "succeeded") and running(row)
