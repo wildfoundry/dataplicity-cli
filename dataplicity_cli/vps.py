@@ -113,9 +113,11 @@ class Workspace:
         if mode == "renew":
             # A renewal may retry a known rollback within its existing budget.
             # Never repeat an open or close, or extend a denied lease.
-            return self._request("POST", path, timeout=8,
+            # Renew every 10s on a 45s lease. Leave room for a slow
+            # controller and retain margin before the relay must close.
+            return self._request("POST", path, timeout=25,
                 json_data=dict(mode=mode, transport="ssh", **fields))
-        return response_data(self.api.request("POST", path, timeout=8,
+        return response_data(self.api.request("POST", path, timeout=25 if mode == "open" else 8,
             json_data=dict(mode=mode, transport="ssh", **fields)))
 
 
