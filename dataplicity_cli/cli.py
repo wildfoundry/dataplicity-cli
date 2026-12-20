@@ -3428,7 +3428,7 @@ def devices_port_forward(
 
 
 def _vps_workspace(ctx, organisation, *, lookup=False):
-    from .vps import Workspace, VPSError
+    from .vps import Workspace, VPSError, response_data
     state = _ctx(ctx)
     if not _is_configured_for_auth(state.config) and sys.stdin.isatty() and not state.json_output:
         email = _resolve_email_for_auth(state, provided_email=None)
@@ -3443,7 +3443,10 @@ def _vps_workspace(ctx, organisation, *, lookup=False):
     hint = state.config.vps_org_hint(owner, time.time()) if lookup else None
     if hint and re.fullmatch(r"[a-fA-F0-9]{64}", hint):
         return Workspace(state.api, hint)
-    profile = _extract_org_summary_from_profile(_load_user_profile_payload(state)) or {}
+    profile_response = state.api.get("/api/users/me/")
+    if profile_response.status_code == 404:
+        profile_response = state.api.get("/profile/")
+    profile = _extract_org_summary_from_profile(response_data(profile_response, "Organisation lookup")) or {}
     workspace = Workspace(state.api, profile.get("hash_id", ""))
     if lookup:
         with suppress(OSError):
@@ -3766,9 +3769,15 @@ async def _vps_session(workspace, server, url, args, timeout):
     client = TunnelM2MClient(websocket_url(url), identity_headers(workspace.api.config.install_id))
     client.frame_bytes = 16384
     session = None
+    # Cancelling to_thread doesn't stop an in-flight renewal. Close the stream
+    # immediately but serialize API calls so logout cannot race that renewal.
+    request_lock = threading.Lock()
 
     async def call(mode, **fields):
-        return await asyncio.to_thread(workspace.channel, server, mode, **fields)
+        def send():
+            with request_lock:
+                return workspace.channel(server, mode, **fields)
+        return await asyncio.to_thread(send)
 
     async def open_channel():
         nonlocal session

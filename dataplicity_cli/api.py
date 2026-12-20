@@ -344,12 +344,14 @@ class ApiClient:
             return changed
         except ValueError:
             return ApiResponse(False, 0, None, INVALID_RECIPIENT)
-        except requests.RequestException:
+        except requests.RequestException as error:
             if owner is not None:
                 try:
                     self._assert_actor(owner)
                 except ConfigError:
                     return changed
+            if isinstance(error, requests.Timeout):
+                return ApiResponse(False, 0, None, "The API request timed out.")
             return ApiResponse(False, 0, None, "The API request failed. Check your connection or sign in again.")
 
         auth_failure = resp.status_code == 401 or self._response_indicates_invalid_jwt(resp)

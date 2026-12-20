@@ -45,15 +45,22 @@ def builds(catalogue):
                    instance_class=size["id"], catalogue_digest=catalogue["digest"])
 
 
-def response_data(response):
+def response_data(response, operation="VPS request"):
     if not response.ok or not isinstance(response.data, dict):
+        if response.status_code == 0:
+            # Never print arbitrary exception text, headers or response bodies.
+            if response.text == "The saved account changed. Start this command again.":
+                raise VPSError(response.text)
+            if response.text == "The API request timed out.":
+                raise VPSError(f"{operation} timed out waiting for the Dataplicity API.")
+            raise VPSError(f"{operation} failed before the Dataplicity API returned a response.")
         detail = response.data.get("detail") if isinstance(response.data, dict) else None
         raise VPSError(detail if isinstance(detail, str) else {
             401: "Sign in again with dataplicity auth login or dataplicity auth sso.",
             403: "VPS permission denied. Check your organisation and access grant.",
             404: "VPS access is unavailable for this organisation or environment.",
             409: "Availability changed. Refresh with dataplicity vps options.",
-        }.get(response.status_code, "VPS request failed. Check your connection and workspace."))
+        }.get(response.status_code, f"{operation} failed (HTTP {response.status_code})."))
     return response.data
 
 
@@ -87,7 +94,8 @@ class Workspace:
                          and detail == "Account identity state is busy. Retry this operation.")
             if not (workspace_busy or read_busy):
                 break
-        return response_data(response)
+        return response_data(response, "SSH renewal" if renewal else
+                             "VPS lookup" if method == "GET" else "VPS request")
 
     def read(self, timeout=45, *, inventory=False, target=None):
         data = self._request("GET", self.path + "workspace/", timeout=timeout,
@@ -118,7 +126,7 @@ class Workspace:
             return self._request("POST", path, timeout=25,
                 json_data=dict(mode=mode, transport="ssh", **fields))
         return response_data(self.api.request("POST", path, timeout=25 if mode == "open" else 8,
-            json_data=dict(mode=mode, transport="ssh", **fields)))
+            json_data=dict(mode=mode, transport="ssh", **fields)), "SSH setup" if mode == "open" else "SSH close")
 
 
 def running(row):
