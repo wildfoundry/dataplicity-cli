@@ -31,7 +31,9 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_data_eof_and_close(self):
         client = self.client()
+        self.assertFalse(client.channel_announced.is_set())
         await client._handle_packet(14, [7])
+        self.assertTrue(client.channel_announced.is_set())
         queue = client.channel_queue(7)
         self.assertIs(queue, client.channel_queue(7))
         await client._handle_packet(6, [7, b"hello"])

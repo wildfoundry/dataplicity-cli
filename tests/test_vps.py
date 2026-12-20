@@ -470,6 +470,8 @@ def test_default_ssh_resolves_and_binds_in_one_request(tmp_path, ready):
     Config(auth_method='jwt', access_token='fake').save(cfg)
     relay = AsyncMock()
     relay.wait_for_binding.return_value = ("identity", "challenge")
+    relay.channel_announced = asyncio.Event()
+    relay.channel_announced.set()
     grant = dict(session="s", lease_seconds=45, port=8)
     opened = dict(grant, organisation=ORG, server=dict(id=ID, name="web-01"))
     if not ready:
@@ -506,3 +508,32 @@ def test_direct_ssh_rejects_wrong_target_before_native_connection(org, name):
         asyncio.run(_vps_session(Workspace(api, ORG), None, "wss://router.example.org/", Mock(), 4, target="web-01"))
     native.assert_not_called()
     relay.close.assert_awaited_once()
+
+@pytest.mark.parametrize("session", ["s", "changed"])
+def test_ssh_announcement_wakes_confirmation_and_never_supplies_a_port(session):
+    async def scenario():
+        api, relay = Mock(), AsyncMock()
+        relay.wait_for_binding.return_value = ("identity", "challenge")
+        relay.channel_announced = asyncio.Event()
+        api.request.side_effect = [ok(dict(session="s", organisation=ORG, lease_seconds=45,
+                                           server=dict(id=ID, name="web-01"))),
+                                   ok(dict(session=session, port=73, lease_seconds=45)), ok({})]
+        with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", return_value=relay), \
+                patch("dataplicity_cli.cli._vps_native_ssh", new=AsyncMock(return_value=0)) as native:
+            connection = asyncio.create_task(_vps_session(Workspace(api, ORG), None,
+                        "wss://router.example.org/", lambda row: [], 10, target="web-01"))
+            for _ in range(100):
+                if api.request.called:
+                    break
+                await asyncio.sleep(0.01)
+            native.assert_not_called()
+            relay.channel_announced.set()
+            if session == "s":
+                assert await asyncio.wait_for(connection, 1) == 0
+                native.assert_awaited_once_with(relay, 73, [])
+            else:
+                with pytest.raises(VPSError, match="access changed"):
+                    await asyncio.wait_for(connection, 1)
+                native.assert_not_called()
+            assert [c.kwargs["json_data"]["mode"] for c in api.request.call_args_list] == ["open", "renew", "close"]
+    asyncio.run(scenario())

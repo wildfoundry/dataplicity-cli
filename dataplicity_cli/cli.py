@@ -3823,10 +3823,23 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None):
         else:
             session = grant["session"]
         while True:
-            await asyncio.sleep(1)
+            if target and not client.channel_announced.is_set():
+                # This single-use relay announces a channel as soon as the
+                # publisher binds. Use that only as a wake-up. Only Gateway
+                # can tell us the admitted port for this exact session.
+                wait = max(0, min(5, (deadline - loop.time()) / 2))
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(client.channel_announced.wait(), wait)
+            else:
+                await asyncio.sleep(0 if target else 1)
             grant = await call("renew", session=session)
+            if grant["session"] != session:
+                raise VPSError("SSH access changed. Reconnect to authorise a new session.")
             if grant.get("port"):
                 return grant
+            if target and client.channel_announced.is_set():
+                # The router notification can beat publication of the port.
+                await asyncio.sleep(1)
 
     async def renew(grant):
         while True:

@@ -22,6 +22,7 @@ class TunnelM2MClient(M2MClient):
         super().__init__(url, extra_headers=extra_headers)
         self.challenge: str = ""
         self._binding_event = asyncio.Event()
+        self.channel_announced = asyncio.Event()
         self.instructions: asyncio.Queue = asyncio.Queue(maxsize=self.MAX_CHANNELS)
         self._channel_open_queue = asyncio.Queue(maxsize=self.MAX_CHANNELS)
 
@@ -111,6 +112,7 @@ class TunnelM2MClient(M2MClient):
             return
         if packet_type == PACKETS["notify_open"] and packet_body:
             self.channel_queue(int(packet_body[0]))
+            self.channel_announced.set()
             return
         if packet_type == PACKETS["route"] and len(packet_body) >= 2:
             port, data = int(packet_body[0]), packet_body[1]
