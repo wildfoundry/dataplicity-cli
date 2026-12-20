@@ -41,6 +41,7 @@ from .client_identity import identity_headers
 from .config import Config, ConfigError, default_config_path
 from .native_auth import NativeLogin, identity_origin
 from .m2m import M2MClient
+from . import mcp
 
 
 class _SafeConfigGroup(TyperGroup):
@@ -1881,6 +1882,60 @@ def main(
     ):
         _run_embedded_shell(ctx.obj)
         raise typer.Exit(code=0)
+
+
+mcp_app = typer.Typer(help="Use Dataplicity MCP with your signed-in account", no_args_is_help=True)
+app.add_typer(mcp_app, name="mcp")
+
+
+def _mcp_client(ctx: typer.Context) -> ApiClient:
+    api = _ctx(ctx).api
+    if api.config.auth_method != "jwt" or not api.config.access_token:
+        typer.echo("Sign in with dataplicity auth login or dataplicity auth sso before using MCP.", err=True)
+        raise typer.Exit(code=2)
+    return api
+
+
+@mcp_app.command("serve")
+def mcp_serve(
+    ctx: typer.Context,
+    allow_writes: bool = typer.Option(False, "--allow-writes", help="Allow tools that change state or open remote access"),
+) -> None:
+    """Serve MCP over stdin and stdout. Read-only by default."""
+    mcp.serve(_mcp_client(ctx), allow_writes=allow_writes)
+
+
+def _mcp_result(ctx: typer.Context, method: str, params: dict, allow_writes: bool = False) -> None:
+    message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    reply = mcp.exchange(_mcp_client(ctx), message, allow_writes=allow_writes)
+    if "error" in reply:
+        typer.echo(json.dumps(reply["error"]), err=True)
+        raise typer.Exit(code=1)
+    result = reply["result"]
+    typer.echo(json.dumps(result, indent=2))
+    if result.get("isError"):
+        raise typer.Exit(code=1)
+
+
+@mcp_app.command("tools")
+def mcp_tools(ctx: typer.Context, cursor: Optional[str] = typer.Option(None, "--cursor")) -> None:
+    """Print the live catalogue and argument schemas as JSON."""
+    _mcp_result(ctx, "tools/list", {"cursor": cursor} if cursor else {})
+
+
+@mcp_app.command("call")
+def mcp_call(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Tool name from dataplicity mcp tools"),
+    arguments: str = typer.Option("{}", "--arguments", help="Tool arguments as a JSON object"),
+    allow_writes: bool = typer.Option(False, "--allow-writes", help="Allow this call to change state or open remote access"),
+) -> None:
+    """Run one tool by name and print its MCP result as JSON."""
+    try:
+        params = mcp.parse_object(arguments)
+    except (ValueError, RecursionError):
+        raise typer.BadParameter("Supply a JSON object.", param_hint="--arguments") from None
+    _mcp_result(ctx, "tools/call", {"name": name, "arguments": params}, allow_writes)
 
 
 @app.command("setup")
