@@ -273,9 +273,12 @@ def test_org_hint_expires_and_does_not_cross_a_login(tmp_path):
     assert config.vps_org_hint(owner, 309) == ORG
     assert config.vps_org_hint(owner, 310) is None
     assert config.vps_org_hint(owner, 9) is None
+    assert config.vps_org_hint(owner, 310, ssh=True) == ORG
+    assert config.vps_org_hint(owner, 86410, ssh=True) is None
     config.install_user_tokens("two", None)
     config.save(path)
     assert config.vps_org_hint(config.capture_owner(), 11) is None
+    assert config.vps_org_hint(config.capture_owner(), 11, ssh=True) is None
 
 
 def test_target_read_shares_one_budget_across_busy_retries():

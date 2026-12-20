@@ -3427,7 +3427,7 @@ def devices_port_forward(
         _print_json(result)
 
 
-def _vps_workspace(ctx, organisation, *, lookup=False):
+def _vps_workspace(ctx, organisation, *, lookup=False, ssh=False):
     from .vps import Workspace, VPSError, response_data
     state = _ctx(ctx)
     if not _is_configured_for_auth(state.config) and sys.stdin.isatty() and not state.json_output:
@@ -3440,7 +3440,7 @@ def _vps_workspace(ctx, organisation, *, lookup=False):
     if organisation:
         return Workspace(state.api, organisation)
     owner = state.config.capture_owner()
-    hint = state.config.vps_org_hint(owner, time.time()) if lookup else None
+    hint = state.config.vps_org_hint(owner, time.time(), ssh=ssh) if lookup else None
     if hint and re.fullmatch(r"[a-fA-F0-9]{64}", hint):
         return Workspace(state.api, hint)
     profile_response = state.api.get("/api/users/me/")
@@ -3902,7 +3902,7 @@ def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, time
         if state.config.base_url == DEFAULT_BASE_URL:
             # Only the production gateway has a fixed, trusted global ingress.
             # Custom gateways advertise their own endpoint in the workspace.
-            workspace = _vps_workspace(ctx, org, lookup=True)
+            workspace = _vps_workspace(ctx, org, lookup=True, ssh=True)
             url = "wss://m2m.dataplicity.com/m2m/"
             server, args = None, ssh_args
         else:
