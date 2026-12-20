@@ -431,6 +431,30 @@ def test_preview_never_dispatches(run):
     assert json.loads(result.output)["validated"] == ["local_field_names"] and not send.called
 
 
+def test_rate_limited_reads_keep_cursor_and_do_not_resubmit_changes(run):
+    limited = ApiResponse(False, 429, {}, "", retry_after=15)
+    with patch("dataplicity_cli.vps.time.sleep") as pause:
+        result, send = run("list", "--after", ID, responses=[limited, paged()])
+        assert result.exit_code == 0
+        pause.assert_called_once_with(15)
+        assert send.call_args_list[0] == send.call_args_list[1]
+        assert send.call_args.kwargs["params"]["after"] == ID
+        result, send = run("list", responses=[limited, limited])
+        assert result.exit_code == 1 and send.call_count == 2 and "15 seconds" in result.output
+        result, send = run("shutdown", ID, "--yes", responses=[inventory(actions=["shutdown"]), limited])
+        assert result.exit_code == 1 and send.call_count == 2
+        assert pause.call_count == 2
+    with patch("dataplicity_cli.vps_commands.sleep") as pause:
+        result, send = run("wait", POINT, responses=[limited, history(event())])
+        assert result.exit_code == 0 and send.call_count == 2
+        pause.assert_called_once_with(15)
+    with patch("dataplicity_cli.vps_commands.monotonic", side_effect=[0, 0, 1, 5]), \
+            patch("dataplicity_cli.vps_commands.sleep") as pause:
+        result, send = run("wait", POINT, "--timeout", "5", responses=[limited])
+        pause.assert_called_once_with(4)
+        assert result.exit_code == 3 and send.call_count == 1 and POINT in result.output
+
+
 def test_receipt_wait_and_resume(run):
     result, send = run("shutdown", ID, "--wait", "--yes", responses=[inventory(actions=["shutdown"])])
     assert result.exit_code == 1 and send.call_count == 1

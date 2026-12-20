@@ -12,6 +12,12 @@ class VPSError(RuntimeError):
     pass
 
 
+class VPSRateLimit(VPSError):
+    def __init__(self, seconds):
+        self.seconds = seconds
+        super().__init__(f"VPS rate limit reached. Try again in {seconds} seconds.")
+
+
 class SSHAdmissionBusy(VPSError):
     """Gateway rejected setup before issuing a session or binding the relay."""
 
@@ -57,6 +63,8 @@ def builds(catalogue, *, transient=False):
 
 def response_data(response, operation="VPS request"):
     if not response.ok or not isinstance(response.data, dict):
+        if response.status_code == 429 and response.retry_after:
+            raise VPSRateLimit(response.retry_after)
         if response.status_code == 0:
             # Never print arbitrary exception text, headers or response bodies.
             if response.text == "The saved account changed. Start this command again.":
@@ -87,7 +95,8 @@ class Workspace:
         # conflict. Keep the original placement digest, body and idempotency key.
         # Never retry a stale catalogue, transport error or ambiguous result.
         renewal = method == "POST" and path.endswith("/recovery/") and kwargs["json_data"]["mode"] == "renew"
-        targeted = renewal or (method == "GET" and bool({"target", "operation"}.intersection(kwargs.get("params") or {})))
+        params = kwargs.get("params") or {}
+        targeted = renewal or (method == "GET" and bool({"target", "operation"}.intersection(params)))
         deadline = time.monotonic() + kwargs.get("timeout", 20)
         for delay in (0, 0.4, 1, 2):
             if delay and targeted:
@@ -98,6 +107,13 @@ class Workspace:
             if delay:
                 time.sleep(delay)
             response = self.api.request(method, path, **kwargs)
+            # Allow a single rate-window pause per read. Operation waits own
+            # their deadline and interactive connection setup must stay fast.
+            if (response.status_code == 429 and method == "GET" and response.retry_after
+                    and (not targeted or (params.get("view") == "history" and "operation" not in params))):
+                time.sleep(response.retry_after)
+                response = self.api.request(method, path, **kwargs)
+                break
             detail = response.data.get("detail") if isinstance(response.data, dict) else None
             workspace_busy = response.status_code == 409 and detail == _WORKSPACE_BUSY
             read_busy = ((renewal or method == "GET") and response.status_code == 503

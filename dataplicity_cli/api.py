@@ -38,6 +38,7 @@ class ApiResponse:
     status_code: int
     data: Any
     text: str
+    retry_after: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -390,7 +391,12 @@ class ApiClient:
         ok = 200 <= resp.status_code < 300
         if not ok and not text:
             text = f"HTTP {resp.status_code}"
-        return ApiResponse(ok, resp.status_code, payload, text)
+        retry_after = None
+        if resp.status_code == 429:
+            value = resp.headers.get("Retry-After", "").strip()
+            if len(value) <= 2 and value.isascii() and value.isdecimal() and 1 <= int(value) <= 60:
+                retry_after = int(value)
+        return ApiResponse(ok, resp.status_code, payload, text, retry_after)
 
     def get(self, path: str, *, params: Optional[Dict[str, Any]] = None) -> ApiResponse:
         return self.request("GET", path, params=params)

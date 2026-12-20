@@ -40,6 +40,9 @@ Inventory follows all pages automatically. Use `--page` or `--after` for one pag
 at a time. Keep the same filters and use the JSON `next` cursor until it is null,
 even when a page has no matches. Each inventory page contains up to 100 records
 before filtering. Name matching ignores case. State matching is exact.
+If the Gateway rate-limits inventory or paged history, the CLI can pause once
+per page for the requested delay of up to 60 seconds. Operation waits count
+this delay against the timeout. Rate limits never trigger a write retry.
 `fleet-map list` supports separate paging through location markers.
 
 History is newest first. The CLI filters the server's pages locally. Dates use

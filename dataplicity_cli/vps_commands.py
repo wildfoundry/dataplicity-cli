@@ -20,7 +20,7 @@ import typer
 
 from .api import ApiClient
 from .config import Config, DEFAULT_BASE_URL
-from .vps import VPSError, public_key, response_data
+from .vps import VPSError, VPSRateLimit, public_key, response_data
 
 app = typer.Typer(
     help="Manage private servers and hosted services with your user login. Start with dataplicity vps list.",
@@ -704,6 +704,9 @@ def wait_for(ctx, ws, receipt, timeout):
             if event["operation_id"] != operation or result["id"] != receipt.get("id", result["id"]):
                 raise VPSError("Unexpected VPS operation or server.")
             status = event["state"]
+        except VPSRateLimit as exc:
+            sleep(max(0, min(exc.seconds, deadline - monotonic())))
+            continue
         except (VPSError, ValueError, KeyError, TypeError) as exc:
             output(ctx, dict(receipt, ok=False, detail=str(exc) if isinstance(exc, VPSError)
                              else "Invalid VPS operation response."))
