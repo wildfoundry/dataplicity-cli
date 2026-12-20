@@ -3761,7 +3761,7 @@ async def _vps_native_ssh(client, port, args):
                 await proc.wait()
 
 
-async def _vps_session(workspace, server, url, args, timeout):
+async def _vps_session(workspace, server, url, args, timeout, *, target=None):
     from .tunnel_transport import TunnelM2MClient
     from .tunnels import websocket_url
     from .vps import SSHAdmissionBusy, VPSError
@@ -3781,7 +3781,7 @@ async def _vps_session(workspace, server, url, args, timeout):
         return await asyncio.to_thread(send)
 
     async def open_channel():
-        nonlocal client, session
+        nonlocal client, session, server, args
         challenges = set()
         while True:
             client = TunnelM2MClient(websocket_url(url), identity_headers(workspace.api.config.install_id))
@@ -3797,7 +3797,8 @@ async def _vps_session(workspace, server, url, args, timeout):
                 raise asyncio.TimeoutError()
             try:
                 grant = await call("open", setup_timeout=min(45, remaining),
-                                   identity=identity, challenge=challenge)
+                                   identity=identity, challenge=challenge,
+                                   **({"target": target} if target else {}))
                 break
             except SSHAdmissionBusy:
                 # Only a confirmed rejection before binding allows a fresh
@@ -3807,7 +3808,20 @@ async def _vps_session(workspace, server, url, args, timeout):
                 await client.close()
                 client = None
                 await asyncio.sleep(1)
-        session = grant["session"]
+        if target:
+            from uuid import UUID
+            row = grant.get("server")
+            if (grant.get("organisation") != workspace.org or not isinstance(row, dict)
+                    or target not in (row.get("name"), row.get("id"))
+                    or not isinstance(row.get("id"), str) or str(UUID(row["id"])) != row["id"]):
+                raise VPSError("Unexpected VPS target or organisation. Check --org.")
+            server = row["id"]
+            session = grant["session"]
+            args = args(row)
+            if grant.get("port"):
+                return grant
+        else:
+            session = grant["session"]
         while True:
             await asyncio.sleep(1)
             grant = await call("renew", session=session)
@@ -3824,6 +3838,9 @@ async def _vps_session(workspace, server, url, args, timeout):
 
     try:
         grant = await asyncio.wait_for(open_channel(), timeout)
+        if (grant["session"] != session or type(grant["port"]) is not int or grant["port"] <= 0
+                or type(grant.get("lease_seconds")) not in (int, float) or not 0 < grant["lease_seconds"] <= 45):
+            raise VPSError("Invalid VPS SSH session.")
         lease = asyncio.create_task(renew(grant))
         ssh = asyncio.create_task(_vps_native_ssh(client, grant["port"], args))
         try:
@@ -3862,33 +3879,48 @@ def _vps_matching_identity(row):
 def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, timeout):
     from uuid import UUID
     from .vps import VPSError, running
+    from .config import DEFAULT_BASE_URL
     state = _ctx(ctx)
-    try:
-        workspace, data, row = _vps_lookup(ctx, org, target)
-        if not running(row):
-            raise VPSError(f"SSH needs a running server with a confirmed private address. Check dataplicity vps history {row['name']}.")
-        url = data["catalogue"]["capabilities"].get("private_ssh_url")
-        if not row.get("private_ssh"):
-            raise VPSError(f"{row['name']} is running. Dataplicity hasn't enabled private SSH for this server "
-                           "and sign-in. No SSH key was tried. Ask your administrator to check relay access.")
-        if not url:
-            raise VPSError(f"{row['name']} is running. The private SSH relay is unavailable. "
-                           "No SSH key was tried. Try again shortly.")
+
+    def ssh_args(row):
         server = str(UUID(row["id"]))
         alias = f"vps-{server}.{workspace.org}.dataplicity"
         args = ["-o", f"HostKeyAlias={alias}", "-o", "CheckHostIP=no", "-o", "ControlPath=none",
                 "-o", "StrictHostKeyChecking=" + ("yes" if strict else "ask"),
                 "-o", "PreferredAuthentications=publickey", "-o", "ForwardAgent=no"]
-        if identity_file is None and user in (None, "vmadmin"):
-            identity_file = _vps_matching_identity(row)
-        if identity_file:
-            args.extend(["-i", str(identity_file.expanduser()), "-o", "IdentitiesOnly=yes"])
+        key = identity_file
+        if key is None and user in (None, "vmadmin"):
+            key = _vps_matching_identity(row)
+        if key:
+            args.extend(["-i", str(key.expanduser()), "-o", "IdentitiesOnly=yes"])
         args.extend(["-l", user or "vmadmin", "127.0.0.1"])
         if remote_command:
             args.append(remote_command)
+        return args
+
+    try:
+        if state.config.base_url == DEFAULT_BASE_URL:
+            # Only the production gateway has a fixed, trusted global ingress.
+            # Custom gateways advertise their own endpoint in the workspace.
+            workspace = _vps_workspace(ctx, org, lookup=True)
+            url = "wss://m2m.dataplicity.com/m2m/"
+            server, args = None, ssh_args
+        else:
+            workspace, data, row = _vps_lookup(ctx, org, target)
+            if not running(row):
+                raise VPSError(f"SSH needs a running server with a confirmed private address. Check dataplicity vps history {row['name']}.")
+            url = data["catalogue"]["capabilities"].get("private_ssh_url")
+            if not row.get("private_ssh"):
+                raise VPSError(f"{row['name']} is running. Dataplicity hasn't enabled private SSH for this server "
+                               "and sign-in. No SSH key was tried. Ask your administrator to check relay access.")
+            if not url:
+                raise VPSError(f"{row['name']} is running. The private SSH relay is unavailable. "
+                               "No SSH key was tried. Try again shortly.")
+            server, args = str(UUID(row["id"])), ssh_args(row)
         # The session cannot outlive the access token presented on open.
         workspace.api.ensure_fresh_access_token(skew_seconds=240)
-        raise typer.Exit(asyncio.run(_vps_session(workspace, server, url, args, timeout)))
+        options = {"target": target} if server is None else {}
+        raise typer.Exit(asyncio.run(_vps_session(workspace, server, url, args, timeout, **options)))
     except VPSError as exc:
         _vps_error(state, exc)
     except (TimeoutError, asyncio.TimeoutError):
