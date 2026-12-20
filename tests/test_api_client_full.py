@@ -272,3 +272,10 @@ class ApiClientFullTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_request_timeout_is_distinct_and_redacted():
+    client = ApiClient(Config(base_url="https://example.test"))
+    client.session.request = Mock(side_effect=requests.Timeout("private endpoint and parameters"))
+    result = client.get("/status")
+    assert result == ApiResponse(False, 0, None, "The API request timed out.")

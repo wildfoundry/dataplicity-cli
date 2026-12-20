@@ -340,3 +340,72 @@ def test_ssh_and_build_refresh_short_tokens_before_admission(run):
             patch("dataplicity_cli.cli._vps_session", new=AsyncMock(return_value=0)):
         assert run("ssh", ID, "--org", ORG).exit_code == 0
         refresh.assert_called_once_with(skew_seconds=240)
+
+
+def test_vps_errors_keep_the_failing_step_and_hide_untrusted_transport_text(run):
+    timeout = ApiResponse(False, 0, None, "The API request timed out.")
+    with patch("dataplicity_cli.api.ApiClient.request", return_value=timeout) as api:
+        result = run("ssh", ID)
+        assert "Organisation lookup timed out" in result.output
+        api.assert_called_once()
+        result = run("ssh", ID, "--org", ORG)
+        assert "VPS lookup timed out" in result.output
+
+    api = Mock()
+    for mode, message in (("open", "SSH setup"), ("renew", "SSH renewal"), ("close", "SSH close")):
+        api.request.reset_mock()
+        api.request.return_value = timeout
+        with pytest.raises(VPSError, match=message + " timed out"):
+            Workspace(api, ORG).channel(ID, mode)
+        api.request.assert_called_once()
+    changed = "The saved account changed. Start this command again."
+    with pytest.raises(VPSError, match="saved account changed"):
+        response_data(ApiResponse(False, 0, None, changed))
+    for status, expected in ((0, "before the Dataplicity API"), (502, "HTTP 502")):
+        with pytest.raises(VPSError, match=expected) as error:
+            response_data(ApiResponse(False, status, None, "sensitive transport details"))
+        assert "sensitive" not in str(error.value)
+
+
+def test_ssh_close_waits_for_inflight_renewal_after_stream_disconnect():
+    import threading
+
+    async def scenario():
+        workspace = Mock()
+        workspace.api.config.install_id = "install"
+        in_progress = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def channel(server, mode, **fields):
+            calls.append(mode)
+            if mode == "open":
+                return {"session": "sid"}
+            if mode == "renew" and calls.count("renew") == 2:
+                in_progress.set()
+                assert release.wait(5)
+                calls.append("finished")
+            return dict(session="sid", port=9, lease_seconds=0.03)
+
+        workspace.channel.side_effect = channel
+        client = AsyncMock()
+        client.wait_for_binding.return_value = ("identity", "challenge")
+
+        async def native(*args):
+            assert await asyncio.to_thread(in_progress.wait, 5)
+            return 0
+
+        async def release_later():
+            while not client.close.await_count:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            release.set()
+
+        with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", return_value=client), \
+                patch("dataplicity_cli.cli._vps_native_ssh", side_effect=native):
+            status, _ = await asyncio.wait_for(asyncio.gather(
+                _vps_session(workspace, ID, "wss://router.example.org/m2m/", [], 4), release_later()), 8)
+        assert status == 0
+        assert calls == ["open", "renew", "renew", "finished", "close"]
+
+    asyncio.run(scenario())
