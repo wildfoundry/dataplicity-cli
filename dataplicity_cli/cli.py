@@ -3551,12 +3551,14 @@ def vps_retry_setup(ctx: typer.Context, target: str, org: Optional[str] = vps_co
         revision = row["desired_revision"]
         key = f"retry-lens-{server}-{revision}"
         if dry_run:
-            return vps_commands.output(ctx, workspace.preview("boot", {"expected_revision": revision}, key, str(server)))
+            vps_commands.output(ctx, workspace.preview("boot", {"expected_revision": revision}, key, str(server)))
+            return
         result = workspace._request("POST", workspace.path + f"servers/{server}/start/",
             json_data={"expected_revision": revision},
             headers={"Idempotency-Key": key})
         if wait:
-            return vps_commands.wait_for(ctx, workspace, result, timeout)
+            vps_commands.wait_for(ctx, workspace, result, timeout)
+            return
         if state.json_output:
             _print_json(result)
         else:
@@ -3742,7 +3744,8 @@ def vps_create(
             options[0]["transient"] = True
         result = workspace.create(options[0], name, keys, request_id, dry_run=dry_run)
         if dry_run:
-            return vps_commands.output(ctx, result)
+            vps_commands.output(ctx, result)
+            return
         operation, ident = result["operation_id"], result["id"]
         result.update(idempotency_key=request_id, ready=False)
         if not state.json_output:

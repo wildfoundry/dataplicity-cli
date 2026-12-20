@@ -107,7 +107,8 @@ def show(ctx: typer.Context, target: str, org: Optional[str] = ORG):
         row, _ = server(ws, target, full=True, archived=True)
         from . import cli
         if cli._ctx(ctx).json_output:
-            return output(ctx, row)
+            output(ctx, row)
+            return
         typer.echo(f"{row['name']} · {cli._vps_state(row)} · {row['id']}")
         for field, label in (("address", "Private IP"), ("instance_class", "Size"), ("image", "Image"),
                              ("region_id", "Region"), ("operation_id", "Latest operation"),
@@ -167,14 +168,16 @@ def install_logs(ctx: typer.Context, target: str, org: Optional[str] = ORG, yes:
     with workspace(ctx, org) as ws:
         row, path = server(ws, target, targeted=True, wait=wait and not dry_run)
         if dry_run:
-            return output(ctx, ws.preview("guest.install", {"expected_revision": row["desired_revision"]},
+            output(ctx, ws.preview("guest.install", {"expected_revision": row["desired_revision"]},
                                           str(uuid4()), row["id"]))
+            return
         confirm(ctx, ws, f"Install logging on {row['name']} ({row['id']})", yes)
         if wait:
             receipt = ws.write(path + "logs/install/?receipt=1", {})
             if not receipt.get("operation_id"):
                 raise VPSError("An installation is in progress without a receipt for this sign-in. Check vps logs.")
-            return wait_for(ctx, ws, {"id": row["id"], "operation_id": receipt["operation_id"]}, timeout)
+            wait_for(ctx, ws, {"id": row["id"], "operation_id": receipt["operation_id"]}, timeout)
+            return
         output(ctx, ws.write(path + "logs/install/", {}))
 
 
@@ -208,11 +211,13 @@ def action(ctx, target, org, command, yes, key, dry_run, wait, timeout, **fields
         body = dict(fields, expected_revision=revision)
         key = key or str(uuid4())
         if dry_run:
-            return output(ctx, ws.preview(permission, body, key, row["id"]))
+            output(ctx, ws.preview(permission, body, key, row["id"]))
+            return
         confirm(ctx, ws, description, yes)
         receipt = ws.write(path + command + "/", body, key=key)
         if wait:
-            return wait_for(ctx, ws, receipt, timeout)
+            wait_for(ctx, ws, receipt, timeout)
+            return
         output(ctx, receipt)
 
 
@@ -362,25 +367,31 @@ def register_read(group, verb, route, filters):
             output(ctx, data)
 
 
+def redis_acl_pair():
+    # Redis ACL requires a hex SHA-256 fingerprint of the exact wire token.
+    # Generate 256 random bits here. Never derive one from a human passphrase.
+    token = secrets.token_hex(32)
+    return token, hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
 def database_credential(ctx, route, body):
     # Follow the dashboard's password formats. The verifier is the only
     # credential included in a build request. Save the password before sending.
     if route == "redis/" and "password_sha256" not in body:
         require_terminal(ctx)
-        password = secrets.token_hex(32)
-        body["password_sha256"] = hashlib.sha256(password.encode("ascii")).hexdigest()
+        credential, body["password_sha256"] = redis_acl_pair()
     elif route == "postgres/" and "verifier" not in body:
         require_terminal(ctx)
-        password = secrets.token_urlsafe(30)
+        credential = secrets.token_urlsafe(30)
         salt = secrets.token_bytes(16)
-        key = hashlib.pbkdf2_hmac("sha256", password.encode("ascii"), salt, 4096)
+        key = hashlib.pbkdf2_hmac("sha256", credential.encode("ascii"), salt, 4096)
         stored = hashlib.sha256(hmac.digest(key, b"Client Key", "sha256")).digest()
         server_key = hmac.digest(key, b"Server Key", "sha256")
         encoded = [base64.b64encode(value).decode("ascii") for value in (salt, stored, server_key)]
         body["verifier"] = "SCRAM-SHA-256$4096:{}${}:{}".format(*encoded)
     else:
         return
-    typer.echo(f"Save the generated database password now. It is shown once.\n{password}", err=True)
+    typer.echo(f"Save the generated database password now. It is shown once.\n{credential}", err=True)
     if not typer.confirm("Have you saved the password?", default=False):
         raise VPSError("Database creation cancelled.")
 
@@ -401,8 +412,9 @@ def register_write(group, verb, method, route, keyed, fields):
             body = document(file, fields)
             path = route.format(id=resource)
             if dry_run:
-                return output(ctx, dict(dry_run=True, submitted=False, method=method, route=path,
+                output(ctx, dict(dry_run=True, submitted=False, method=method, route=path,
                                         organisation=ws.org, fields=sorted(body), validated=["local_field_names"]))
+                return
             confirm(ctx, ws, f"Submit {file} to {path}", yes)
             database_credential(ctx, path, body)
             request_id = (key or str(uuid4())) if keyed else None
@@ -480,14 +492,16 @@ def recovery_policy(ctx: typer.Context, target: str, org: Optional[str] = ORG,
         if not policy:
             raise VPSError("Recovery policy unavailable for this server or sign-in.")
         if reset is None and replace is None:
-            return output(ctx, policy)
+            output(ctx, policy)
+            return
         if policy.get("can_manage") is not True:
             raise VPSError("Only the owner can change recovery consent.")
         body = dict(expected_revision=row["desired_revision"], expected_policy_revision=policy["revision"],
                     reset_console_password=policy["reset_console_password"] if reset is None else reset,
                     replace_admin_ssh_key=policy["replace_admin_ssh_key"] if replace is None else replace)
         if dry_run:
-            return preview_target(ctx, ws, row, "recovery-policy", body)
+            preview_target(ctx, ws, row, "recovery-policy", body)
+            return
         confirm(ctx, ws, f"Change recovery consent for {row['name']} ({row['id']})", yes)
         output(ctx, ws.write(path + "credential-recovery-policy/", body, key=key or str(uuid4())))
 
@@ -550,7 +564,8 @@ def recover(ctx, org, target, operation, browser, dry_run, wait, timeout, finger
                 raise VPSError("Select a managed fingerprint from dataplicity vps show.")
             body.update(expected_key_fingerprint=fingerprint, ssh_public_key=public_key(key_file))
         if dry_run:
-            return preview_target(ctx, ws, row, operation, body)
+            preview_target(ctx, ws, row, operation, body)
+            return
         if browser:
             # Only auto-open the built-in dashboard. A custom Gateway cannot
             # choose the origin where the user completes account verification.
@@ -583,8 +598,10 @@ def recover(ctx, org, target, operation, browser, dry_run, wait, timeout, finger
                 accepted = True
                 result = {"id": row["id"], "operation_id": str(UUID(receipt["operation_id"]))}
                 if wait:
-                    return wait_for(ctx, ws, result, timeout)
-                return output(ctx, result)
+                    wait_for(ctx, ws, result, timeout)
+                    return
+                output(ctx, result)
+                return
             raise VPSError("Recovery verification expired. Check server history.")
         finally:
             if not accepted:

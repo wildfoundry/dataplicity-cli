@@ -330,14 +330,17 @@ def test_database_builds_generate_only_in_terminal(run, terminal):
     import hmac
 
     for service in ("redis", "postgres"):
-        with patch("typer.confirm", return_value=True):
+        with patch("typer.confirm", return_value=True), patch(
+                "dataplicity_cli.vps_commands.secrets.token_hex", return_value=bytes(range(32)).hex()) as random_hex:
             result, send = run(service, "create", "--yes", "-f", "-", stdin='{"name":"test"}',
                                human=True, responses=[ok({"state": "building"})])
         password = result.stderr.splitlines()[1]
         body = send.call_args.kwargs["json_data"]
         assert password not in str(body) and password not in result.stdout
         if service == "redis":
-            assert body["password_sha256"] == hashlib.sha256(password.encode()).hexdigest()
+            random_hex.assert_called_with(32)
+            assert password == bytes(range(32)).hex()
+            assert body["password_sha256"] == "6c86c6aac5fb24bcf5d9939cb7d7d5645ce39418f449e03b262dd4fa14b4b92b"
         else:
             kind, params, hashes = body["verifier"].split("$")
             assert kind == "SCRAM-SHA-256"
