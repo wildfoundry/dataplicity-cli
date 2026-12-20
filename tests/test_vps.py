@@ -34,7 +34,7 @@ def ok(data):
 @pytest.fixture
 def run(tmp_path):
     cfg = tmp_path / 'cli.json'
-    Config(auth_method='jwt', access_token='fake').save(cfg)
+    Config(base_url='https://gateway.example.org', auth_method='jwt', access_token='fake').save(cfg)
     return lambda *args: CliRunner().invoke(app, ['--config', str(cfg), *args])
 
 
@@ -273,9 +273,12 @@ def test_org_hint_expires_and_does_not_cross_a_login(tmp_path):
     assert config.vps_org_hint(owner, 309) == ORG
     assert config.vps_org_hint(owner, 310) is None
     assert config.vps_org_hint(owner, 9) is None
+    assert config.vps_org_hint(owner, 310, ssh=True) == ORG
+    assert config.vps_org_hint(owner, 86410, ssh=True) is None
     config.install_user_tokens("two", None)
     config.save(path)
     assert config.vps_org_hint(config.capture_owner(), 11) is None
+    assert config.vps_org_hint(config.capture_owner(), 11, ssh=True) is None
 
 
 def test_target_read_shares_one_budget_across_busy_retries():
@@ -459,3 +462,47 @@ def test_ssh_never_replays_a_proof(failure, seconds, expected):
     assert 0 < api.request.call_args.kwargs["timeout"] <= min(seconds, 45)
     for client in clients[:factory.call_count]:
         client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_default_ssh_resolves_and_binds_in_one_request(tmp_path, ready):
+    cfg = tmp_path / 'cli.json'
+    Config(auth_method='jwt', access_token='fake').save(cfg)
+    relay = AsyncMock()
+    relay.wait_for_binding.return_value = ("identity", "challenge")
+    grant = dict(session="s", lease_seconds=45, port=8)
+    opened = dict(grant, organisation=ORG, server=dict(id=ID, name="web-01"))
+    if not ready:
+        del opened["port"]
+    replies = [ok(opened)] + ([] if ready else [ok(grant)]) + [ok({})]
+    with patch("dataplicity_cli.api.ApiClient.request", side_effect=replies) as api, \
+            patch("dataplicity_cli.cli.shutil.which", return_value="ssh"), \
+            patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", return_value=relay) as connect, \
+            patch("dataplicity_cli.cli._vps_native_ssh", new=AsyncMock(return_value=0)) as native:
+        target = "web-01" if ready else ID
+        result = CliRunner().invoke(app, ["--config", str(cfg), "ssh", "vmadmin@" + target, "--org", ORG,
+                                          "-i", str(tmp_path / "key"), "--strict-host-key-checking"])
+    assert result.exit_code == 0, result.output
+    assert connect.call_args.args[0].startswith("wss://m2m.dataplicity.com/m2m/")
+    assert api.call_args_list[0].args == ("POST", f"/api/vps/organisations/{ORG}/ssh/")
+    assert api.call_args_list[0].kwargs["json_data"] == dict(
+        target=target, mode="open", transport="ssh", identity="identity", challenge="challenge")
+    assert [c.kwargs["json_data"]["mode"] for c in api.call_args_list] == (
+        ["open", "close"] if ready else ["open", "renew", "close"])
+    assert all(c.args[1].endswith(f"/servers/{ID}/recovery/") for c in api.call_args_list[1:])
+    client, port, args = native.await_args.args
+    assert client is relay and port == 8 and f"HostKeyAlias=vps-{ID}.{ORG}.dataplicity" in args
+    assert "StrictHostKeyChecking=yes" in args and str(tmp_path / "key") in args and "ForwardAgent=no" in args
+
+
+@pytest.mark.parametrize("org,name", [(ORG, "wrong"), ("a"*64, "web-01")])
+def test_direct_ssh_rejects_wrong_target_before_native_connection(org, name):
+    api, relay = Mock(), AsyncMock()
+    relay.wait_for_binding.return_value = ("identity", "challenge")
+    api.request.return_value = ok(dict(session="s", port=8, lease_seconds=45, organisation=org,
+                                       server=dict(id=ID, name=name)))
+    with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", return_value=relay), \
+            patch("dataplicity_cli.cli._vps_native_ssh") as native, pytest.raises(VPSError, match="Unexpected"):
+        asyncio.run(_vps_session(Workspace(api, ORG), None, "wss://router.example.org/", Mock(), 4, target="web-01"))
+    native.assert_not_called()
+    relay.close.assert_awaited_once()

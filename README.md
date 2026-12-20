@@ -294,8 +294,9 @@ one at the prompt. The CLI waits for the server to report a running state.
 If the wait times out, check `dataplicity vps list` before submitting another build.
 
 History and SSH request one server at a time. The CLI remembers the signed-in
-organisation identifier for five minutes within that login. The service checks
-access on every request. Pass `--org HASH` to select the organisation explicitly.
+organisation identifier for five minutes for history and up to a day for
+production SSH within that login. The service checks access on every request.
+The CLI never caches a server address, SSH grant or session for reuse. Pass `--org HASH` to select the organisation explicitly.
 
 History shows up to ten recent operations in local time, newest first. A host
 can pick up a request before the server is ready. If the CLI shows “Awaiting

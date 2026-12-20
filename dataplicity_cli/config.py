@@ -252,12 +252,12 @@ class Config:
             self._adopt(record)
             return before != self._credential_state()
 
-    def vps_org_hint(self, owner, now):
+    def vps_org_hint(self, owner, now, *, ssh=False):
         # Routing only. Gateway rechecks this organisation and every grant on
         # each request. No inventory, permissions or relay URLs are cached.
         hint = self._extra.get("vps_org_hint")
         if (isinstance(hint, dict) and hint.get("session") == owner.identity
-                and isinstance(hint.get("at"), (int, float)) and 0 <= now - hint["at"] < 300
+                and isinstance(hint.get("at"), (int, float)) and 0 <= now - hint["at"] < (86400 if ssh else 300)
                 and isinstance(hint.get("org"), str)):
             return hint["org"]
         return None

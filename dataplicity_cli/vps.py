@@ -125,7 +125,7 @@ class Workspace:
             json_data=dict(selection, name=name, ssh_public_keys=[key]), headers={"Idempotency-Key": request_id})
 
     def channel(self, server, mode, *, setup_timeout=25, **fields):
-        path = self.path + f"servers/{UUID(server)}/recovery/"
+        path = self.path + ("ssh/" if server is None and mode == "open" else f"servers/{UUID(server)}/recovery/")
         if mode == "renew":
             # A renewal may retry a known rollback within its existing budget.
             # Never repeat an open or close, or extend a denied lease.
