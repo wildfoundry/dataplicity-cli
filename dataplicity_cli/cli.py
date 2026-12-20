@@ -3764,10 +3764,11 @@ async def _vps_native_ssh(client, port, args):
 async def _vps_session(workspace, server, url, args, timeout):
     from .tunnel_transport import TunnelM2MClient
     from .tunnels import websocket_url
-    from .vps import VPSError
+    from .vps import SSHAdmissionBusy, VPSError
 
-    client = TunnelM2MClient(websocket_url(url), identity_headers(workspace.api.config.install_id))
-    client.frame_bytes = 16384
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    client = None
     session = None
     # Cancelling to_thread doesn't stop an in-flight renewal. Close the stream
     # immediately but serialize API calls so logout cannot race that renewal.
@@ -3780,11 +3781,32 @@ async def _vps_session(workspace, server, url, args, timeout):
         return await asyncio.to_thread(send)
 
     async def open_channel():
-        nonlocal session
-        await client.connect()
-        identity, challenge = await client.wait_for_binding()
-        await client.send_packet("keep_alive")
-        grant = await call("open", identity=identity, challenge=challenge)
+        nonlocal client, session
+        challenges = set()
+        while True:
+            client = TunnelM2MClient(websocket_url(url), identity_headers(workspace.api.config.install_id))
+            client.frame_bytes = 16384
+            await client.connect()
+            identity, challenge = await client.wait_for_binding()
+            if challenge in challenges:
+                raise VPSError("SSH setup did not receive a fresh relay challenge.")
+            challenges.add(challenge)
+            await client.send_packet("keep_alive")
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            try:
+                grant = await call("open", setup_timeout=min(45, remaining),
+                                   identity=identity, challenge=challenge)
+                break
+            except SSHAdmissionBusy:
+                # Only a confirmed rejection before binding allows a fresh
+                # handshake. Never replay a proof or retry an uncertain open.
+                if len(challenges) >= 3 or deadline - loop.time() < 3:
+                    raise
+                await client.close()
+                client = None
+                await asyncio.sleep(1)
         session = grant["session"]
         while True:
             await asyncio.sleep(1)
@@ -3814,7 +3836,8 @@ async def _vps_session(workspace, server, url, args, timeout):
                 task.cancel()
             await asyncio.gather(lease, ssh, return_exceptions=True)
     finally:
-        await client.close()
+        if client is not None:
+            await client.close()
         if session:
             with suppress(Exception):
                 await call("close", session=session)
