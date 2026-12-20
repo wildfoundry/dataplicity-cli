@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from uuid import UUID
 from typing import Any, AsyncIterator, Dict, List, NoReturn, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -32,6 +33,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .terminal import THEME, status_style
+from . import vps_commands
 
 from . import __version__
 from .api import ApiClient, ApiResponse
@@ -68,7 +70,7 @@ app = typer.Typer(
     ),
 )
 auth_app = typer.Typer(help="Authentication commands")
-vps_app = typer.Typer(help="Private servers (internal access required)", no_args_is_help=True)
+vps_app = vps_commands.app
 orgs_app = typer.Typer(help="Organisation commands")
 devices_app = typer.Typer(help="Device commands")
 devices_history_app = typer.Typer(help="Device history commands", no_args_is_help=True)
@@ -524,6 +526,10 @@ SENSITIVE_KEYS = {
     "private_key",
     "provisioning_key",
     "verification_token",
+    "approval",
+    "challenge",
+    "password_sha256",
+    "verifier",
 }
 
 
@@ -3492,7 +3498,7 @@ def _vps_workspace(ctx, organisation, *, lookup=False, ssh=False):
     _require_auth(state)
     if state.config.auth_method != "jwt":
         raise VPSError("VPS requires a user login. Use dataplicity auth login or dataplicity auth sso.")
-    if organisation:
+    if organisation is not None:
         return Workspace(state.api, organisation)
     owner = state.config.capture_owner()
     hint = state.config.vps_org_hint(owner, time.time(), ssh=ssh) if lookup else None
@@ -3553,9 +3559,10 @@ def _vps_operation_label(status):
     }.get(status, "Unknown" if status else "-")
 
 
-def _vps_find(data, target, *, archived=False):
+def _vps_find(data, target, *, archived=False, runners=False):
     from .vps import VPSError
-    matches = [r for r in data["servers"] if not r.get("kind") and not r.get("operator")
+    matches = [r for r in data["servers"]
+               if (not r.get("kind") or (runners and r["kind"] == "runner")) and not r.get("operator")
                and (archived or r["state"] != "decommissioned") and target in (r["name"], r["id"])]
     if len(matches) != 1:
         raise VPSError("Select one VPS by name or UUID. Run dataplicity --json vps list.")
@@ -3583,22 +3590,30 @@ def _vps_reason(row):
             "reboot_timeout": "Restart timed out"}.get(row.get("operation_error"))
 
 
-@vps_app.command("retry-setup")
-def vps_retry_setup(ctx: typer.Context, target: str, org: Optional[str] = typer.Option(None, "--org")) -> None:
+@vps_app.command("retry-setup", rich_help_panel="Manage servers")
+def vps_retry_setup(ctx: typer.Context, target: str, org: Optional[str] = vps_commands.ORG,
+                    dry_run: bool = vps_commands.DRY, wait: bool = vps_commands.WAIT,
+                    timeout: int = vps_commands.TIMEOUT) -> None:
     """Retry Lens setup on the original running guest after a failed build."""
     from .vps import VPSError
-    from uuid import UUID
     state = _ctx(ctx)
     try:
         workspace = _vps_workspace(ctx, org)
-        row = _vps_find(workspace.read(inventory=True), target)
+        row, _ = vps_commands.server(workspace, target, targeted=True, wait=wait and not dry_run)
         if not _vps_lens_retry(row):
             raise VPSError("This server is not eligible for a Lens setup retry. Check its history.")
         server = UUID(row["id"])
         revision = row["desired_revision"]
+        key = f"retry-lens-{server}-{revision}"
+        if dry_run:
+            vps_commands.output(ctx, workspace.preview("boot", {"expected_revision": revision}, key, str(server)))
+            return
         result = workspace._request("POST", workspace.path + f"servers/{server}/start/",
             json_data={"expected_revision": revision},
-            headers={"Idempotency-Key": f"retry-lens-{server}-{revision}"})
+            headers={"Idempotency-Key": key})
+        if wait:
+            vps_commands.wait_for(ctx, workspace, result, timeout)
+            return
         if state.json_output:
             _print_json(result)
         else:
@@ -3607,16 +3622,40 @@ def vps_retry_setup(ctx: typer.Context, target: str, org: Optional[str] = typer.
         _vps_error(state, exc)
 
 
-@vps_app.command("history")
-def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Option(None, "--org")) -> None:
-    """Show up to 10 recent operations for a VPS name or UUID, newest first."""
+@vps_app.command("history", rich_help_panel="Inspect servers")
+def vps_history(
+    ctx: typer.Context, target: str, org: Optional[str] = vps_commands.ORG,
+    all_events: bool = typer.Option(False, "--all", help="Require full history support."),
+    limit: Optional[int] = typer.Option(None, "--limit", min=1, help="Maximum matching operations."),
+    after: Optional[UUID] = typer.Option(None, "--after", help="Continue after this operation UUID."),
+    since: Optional[str] = typer.Option(None, "--since", help="Inclusive UTC date or zoned ISO timestamp."),
+    until: Optional[str] = typer.Option(None, "--until", help="Exclusive UTC date or zoned ISO timestamp."),
+    action: Optional[str] = typer.Option(None, "--action", help="Command name or operation action."),
+    status: Optional[str] = typer.Option(None, "--status", help="Exact state or completed for applied and succeeded."),
+) -> None:
+    """Show operation history for a VPS name or UUID, newest first."""
     from .vps import VPSError
     state = _ctx(ctx)
     try:
-        _, _, row = _vps_lookup(ctx, org, target, history=True)
-        events = row.get("recent_operations", [])[:10]
+        cursor = None
+        explicit = paged = any((all_events, limit, after, since, until, action, status))
+        if paged:
+            workspace = _vps_workspace(ctx, org)
+        else:
+            workspace, _, row = _vps_lookup(ctx, org, target, history=True)
+            events = row.get("recent_operations", [])[:10]
+            paged = row.get("more_history", False)
+            target = row["id"]
+        if paged:
+            page, events, cursor = vps_commands.history(workspace, target, after=after, since=since,
+                until=until, action=action, status=status, limit=limit)
+            if explicit:
+                row = page
         if state.json_output:
-            _print_json({"id": row["id"], "name": row["name"], "recent_operations": events})
+            result = {"id": row["id"], "name": row["name"], "recent_operations": events}
+            if paged:
+                result["next"] = cursor
+            _print_json(result)
             return
         typer.echo(f"{row['name']} — {_vps_state(row)}")
         if row.get("observed_power") == "running" and not row.get("network_attached"):
@@ -3631,12 +3670,15 @@ def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Opti
                    "decommission": "Retire server", "backup": "Back up", "restore": "Restore backup",
                    "resize": "Resize", "replace_ssh_key": "Replace SSH key"}
         table = Table("Requested (local time)", "Action", "Status")
+        wide = state.console.width >= 108 and any("operation_id" in event for event in events)
+        if wide:
+            table.add_column("Operation ID")
         for index, event in enumerate(events):
             when = dt.datetime.fromisoformat(event["created_at"].replace("Z", "+00:00")).astimezone()
             action = actions.get(event["action"], event["action"].replace("_", " ").capitalize())
             # Older servers only allow a boot following a failed create to resume Lens.
             previous = events[index + 1] if index + 1 < len(events) else {}
-            after_failure = previous.get("action") == "create" and previous.get("state") == "failed"
+            after_failure = not paged and previous.get("action") == "create" and previous.get("state") == "failed"
             if event["action"] == "boot" and (event.get("setup_retry") or after_failure or
                     (row["state"] == "failed" and row.get("observed_revision") == 0)):
                 action = "Retry Lens setup"
@@ -3644,22 +3686,32 @@ def vps_history(ctx: typer.Context, target: str, org: Optional[str] = typer.Opti
             if event["state"] == "failed":
                 reason = event.get("error_code") or (row.get("operation_error") if index == 0 else None)
                 status = _vps_reason({"operation_error": reason}) or status
-            table.add_row(when.strftime("%d %b %Y %H:%M:%S"), Text(action), status)
+            table.add_row(when.strftime("%d %b %Y %H:%M:%S"), Text(action), Text(status),
+                          *([Text(event.get("operation_id", "-"))] if wide else []))
         state.console.print(table)
+        if cursor:
+            typer.echo(f"Continue with --after {cursor}")
     except (VPSError, ValueError, TypeError, KeyError) as exc:
         _vps_error(state, exc)
 
 
-@vps_app.command("list")
-def vps_list(ctx: typer.Context, org: Optional[str] = typer.Option(None, "--org")) -> None:
-    """List internal VPSs and their observed build status."""
+@vps_app.command("list", rich_help_panel="Inspect servers")
+def vps_list(ctx: typer.Context, org: Optional[str] = vps_commands.ORG,
+             page: bool = typer.Option(False, "--page", help="Return one page with its continuation cursor."),
+             after: Optional[UUID] = typer.Option(None, "--after", help="Read one page after this cursor."),
+             name: Optional[str] = typer.Option(None, "--name", help="Filter by part of the server name."),
+             server_state: Optional[str] = typer.Option(None, "--state", help="Filter by exact server state.")) -> None:
+    """List private servers and their observed build status."""
     from .vps import VPSError
     state = _ctx(ctx)
     try:
-        data = _vps_workspace(ctx, org).read(inventory=True)
-        servers = [s for s in data["servers"] if not s.get("kind") and not s.get("operator")]
+        page = page or after is not None
+        data = _vps_workspace(ctx, org).read(inventory=True, after=after, single_page=page)
+        servers = [s for s in data["servers"] if not s.get("kind") and not s.get("operator")
+                   and (not name or name.casefold() in s["name"].casefold())
+                   and (not server_state or server_state == s["state"])]
         if state.json_output:
-            _print_json({"servers": servers})
+            _print_json({"servers": servers, **({"next": data.get("server_next")} if page else {})})
             return
         columns = {"name": "Name", "state": "State", "address": "Private IP"}
         if state.console.width >= 94:
@@ -3674,11 +3726,13 @@ def vps_list(ctx: typer.Context, org: Optional[str] = typer.Option(None, "--org"
                 display["operation_state"] = _vps_reason(server)
             table.add_row(*(Text(str(display.get(k) or "-")) for k in columns))
         state.console.print(table)
+        if page and data.get("server_next"):
+            typer.echo(f"Continue with --after {data['server_next']}")
     except (VPSError, ValueError, TypeError, KeyError) as exc:
         _vps_error(state, exc)
 
 
-@vps_app.command("options")
+@vps_app.command("options", rich_help_panel="Inspect servers")
 def vps_options(ctx: typer.Context, org: Optional[str] = typer.Option(None, "--org")) -> None:
     """Show available combinations of region, network, image, size and template."""
     from .vps import VPSError, builds
@@ -3697,16 +3751,18 @@ def vps_options(ctx: typer.Context, org: Optional[str] = typer.Option(None, "--o
         _vps_error(state, exc)
 
 
-@vps_app.command("create")
+@vps_app.command("create", rich_help_panel="Manage servers")
 def vps_create(
     ctx: typer.Context, name: str,
-    public_key: Path = typer.Option(Path("~/.ssh/id_ed25519.pub"), "--public-key"),
+    public_key: Optional[List[Path]] = typer.Option(None, "--public-key", help="Repeat for up to ten Ed25519 keys."),
+    transient: bool = typer.Option(False, "--transient", help="Disposable server without backups or resize."),
     org: Optional[str] = typer.Option(None, "--org"),
     network: Optional[str] = typer.Option(None, "--network", help="Ready network name or UUID"),
     size: Optional[str] = typer.Option(None, "--size"),
     image: Optional[str] = typer.Option(None, "--image"),
     template: Optional[str] = typer.Option(None, "--template"),
     request_id: Optional[str] = typer.Option(None, "--idempotency-key"),
+    dry_run: bool = vps_commands.DRY,
     wait: bool = typer.Option(True, "--wait/--no-wait"),
     timeout: int = typer.Option(300, "--timeout", min=1),
 ) -> None:
@@ -3714,13 +3770,16 @@ def vps_create(
     from .vps import VPSError, builds, public_key as read_key, check_build
     state = _ctx(ctx)
     try:
-        key = read_key(public_key)
+        paths = public_key or [Path("~/.ssh/id_ed25519.pub")]
+        keys = [read_key(path) for path in paths]
+        if len(keys) > 10 or len(keys) != len(set(keys)):
+            raise VPSError("Supply one to ten distinct Ed25519 public keys.")
         workspace = _vps_workspace(ctx, org)
         cat = workspace.read()["catalogue"]
         if cat["capabilities"]["create"] is not True or cat["capabilities"]["paste_ssh_key"] is not True:
             raise VPSError("VPS creation is unavailable. Check your access grant and host capacity.")
         ids = {n["id"] for n in cat["networks"] if network in (None, n["id"], n["name"])}
-        options = [o for o in builds(cat) if o["network_id"] in ids and size in (None, o["instance_class"])
+        options = [o for o in builds(cat, transient=transient) if o["network_id"] in ids and size in (None, o["instance_class"])
                    and image in (None, o["image"]) and template in (None, o["template"])]
         if not options:
             raise VPSError("No available build matches. Run dataplicity vps options.")
@@ -3734,9 +3793,14 @@ def vps_create(
                 raise VPSError("Invalid build choice.")
             options = [options[selected - 1]]
         request_id = request_id or secrets.token_hex(16)
-        if not state.json_output:
+        if not state.json_output and not dry_run:
             typer.echo(f"Creating {name} in {_vps_label(cat, options[0])}", err=True)
-        result = workspace.create(options[0], name, key, request_id)
+        if transient:
+            options[0]["transient"] = True
+        result = workspace.create(options[0], name, keys, request_id, dry_run=dry_run)
+        if dry_run:
+            vps_commands.output(ctx, result)
+            return
         operation, ident = result["operation_id"], result["id"]
         result.update(idempotency_key=request_id, ready=False)
         if not state.json_output:
@@ -3757,18 +3821,20 @@ def vps_create(
                     break
                 time.sleep(min(3, max(0, end - time.monotonic())))
             if not result["ready"]:
-                raise VPSError(f"Still waiting for {name}. Check dataplicity vps history {name} before retrying.")
+                vps_commands.output(ctx, dict(result, ok=False, timed_out=True,
+                    detail=f"Still waiting for {name}. Check dataplicity vps history {name} before retrying."))
+                raise typer.Exit(3)
         if state.json_output:
             _print_json(result)
         elif result["ready"]:
             typer.echo(f"{name} is running at {row['address']}.")
             if row.get("private_ssh") and current["catalogue"]["capabilities"].get("private_ssh_url"):
-                identity = " -i " + shlex.quote(str(public_key.expanduser().with_suffix(""))) if public_key.suffix == ".pub" and public_key.name != "id_ed25519.pub" else ""
+                identity = " -i " + shlex.quote(str(paths[0].expanduser().with_suffix(""))) if paths[0].suffix == ".pub" and paths[0].name != "id_ed25519.pub" else ""
                 typer.echo(f"Connect with dataplicity ssh {name}{identity}")
             else:
                 typer.echo("Private SSH is not enabled for this workspace.")
         else:
-            typer.echo("Build pending. Check dataplicity vps list.")
+            typer.echo(f"Build pending. Operation {operation}. Check dataplicity vps list.")
     except (VPSError, ValueError, TypeError, KeyError) as exc:
         _vps_error(state, exc)
 
@@ -3816,11 +3882,12 @@ async def _vps_native_ssh(client, port, args):
                 await proc.wait()
 
 
-async def _vps_session(workspace, server, url, args, timeout, *, target=None):
+async def _vps_session(workspace, server, url, args, timeout, *, target=None, console=False):
     from .tunnel_transport import TunnelM2MClient
     from .tunnels import websocket_url
     from .vps import SSHAdmissionBusy, VPSError
 
+    label = "Recovery console" if console else "SSH"
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     client = None
@@ -3832,6 +3899,8 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None):
     async def call(mode, **fields):
         def send():
             with request_lock:
+                if console:
+                    fields["console"] = True
                 return workspace.channel(server, mode, **fields)
         return await asyncio.to_thread(send)
 
@@ -3844,7 +3913,7 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None):
             await client.connect()
             identity, challenge = await client.wait_for_binding()
             if challenge in challenges:
-                raise VPSError("SSH setup did not receive a fresh relay challenge.")
+                raise VPSError(f"{label} setup did not receive a fresh relay challenge.")
             challenges.add(challenge)
             await client.send_packet("keep_alive")
             remaining = deadline - loop.time()
@@ -3889,7 +3958,7 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None):
                 await asyncio.sleep(0 if target else 1)
             grant = await call("renew", session=session)
             if grant["session"] != session:
-                raise VPSError("SSH access changed. Reconnect to authorise a new session.")
+                raise VPSError(f"{label} access changed. Reconnect to authorise a new session.")
             if grant.get("port"):
                 return grant
             if target and client.channel_announced.is_set():
@@ -3900,26 +3969,31 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None):
         while True:
             await asyncio.sleep(min(10, grant["lease_seconds"] / 3))
             current = await call("renew", session=session)
-            if current.get("port") != grant["port"] or current["session"] != session:
-                raise VPSError("SSH access changed. Reconnect to authorise a new session.")
+            if (current.get("port") != grant["port"] or current["session"] != session
+                    or type(current.get("lease_seconds")) not in (int, float) or not 0 < current["lease_seconds"] <= 45):
+                raise VPSError(f"{label} access changed. Reconnect to authorise a new session.")
             grant = current
 
     try:
         grant = await asyncio.wait_for(open_channel(), timeout)
         if (grant["session"] != session or type(grant["port"]) is not int or grant["port"] <= 0
                 or type(grant.get("lease_seconds")) not in (int, float) or not 0 < grant["lease_seconds"] <= 45):
-            raise VPSError("Invalid VPS SSH session.")
+            raise VPSError(f"Invalid VPS {label} session.")
         lease = asyncio.create_task(renew(grant))
-        ssh = asyncio.create_task(_vps_native_ssh(client, grant["port"], args))
+        if console:
+            from .remote_access import run_terminal_session
+            stream = asyncio.create_task(run_terminal_session(client, grant["port"], escape_key=b"\x1d"))
+        else:
+            stream = asyncio.create_task(_vps_native_ssh(client, grant["port"], args))
         try:
-            await asyncio.wait((lease, ssh), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((lease, stream), return_when=asyncio.FIRST_COMPLETED)
             if lease.done():
                 lease.result()
-            return ssh.result()
+            return stream.result()
         finally:
-            for task in (lease, ssh):
+            for task in (lease, stream):
                 task.cancel()
-            await asyncio.gather(lease, ssh, return_exceptions=True)
+            await asyncio.gather(lease, stream, return_exceptions=True)
     finally:
         if client is not None:
             await client.close()

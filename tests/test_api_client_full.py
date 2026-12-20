@@ -33,6 +33,17 @@ def _unsigned_jwt(payload: dict) -> str:
 
 
 class ApiClientFullTest(unittest.TestCase):
+    def test_retry_after_only_accepts_bounded_delta_seconds_on_429(self):
+        client = ApiClient(Config(base_url="https://example.test"))
+        for status, value, expected in ((429, " 60 ", 60), (429, "1", 1), (429, "", None),
+                                        (429, "0", None), (429, "61", None), (429, "-1", None),
+                                        (429, "9" * 5000, None), (503, "10", None)):
+            response = _FakeResponse(status)
+            response.headers = {"Retry-After": value}
+            client.session.request = Mock(return_value=response)
+            self.assertEqual(client.get("/x").retry_after, expected)
+            client.session.request.assert_called_once()
+
     def test_build_url_supports_absolute_and_relative(self) -> None:
         client = ApiClient(Config(base_url="https://example.test/"))
         self.assertEqual(client._build_url("/v1/status"), "https://example.test/v1/status")

@@ -537,3 +537,13 @@ def test_ssh_announcement_wakes_confirmation_and_never_supplies_a_port(session):
                 native.assert_not_called()
             assert [c.kwargs["json_data"]["mode"] for c in api.request.call_args_list] == ["open", "renew", "close"]
     asyncio.run(scenario())
+
+
+def test_create_preview_validates_without_submitting(run, tmp_path):
+    pub = tmp_path / 'key.pub'
+    pub.write_text(KEY)
+    with patch('dataplicity_cli.api.ApiClient.request', side_effect=[
+            ok(DATA), ok(dict(action='create', validated=['grant', 'request_fields']))]) as send:
+        result = run('--json', 'vps', 'create', 'web-01', '--org', ORG, '--public-key', str(pub), '--dry-run')
+    assert not json.loads(result.output)['submitted']
+    assert send.call_args.args[1].endswith('/preview/')
