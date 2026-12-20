@@ -12,6 +12,14 @@ class VPSError(RuntimeError):
     pass
 
 
+class SSHAdmissionBusy(VPSError):
+    """Gateway rejected setup before issuing a session or binding the relay."""
+
+
+_WORKSPACE_BUSY = "The VPS workspace is busy. Try again."
+_IDENTITY_BUSY = "Account identity state is busy. Retry this operation."
+
+
 def public_key(path: Path) -> str:
     try:
         with path.expanduser().open("rb") as source:
@@ -89,9 +97,9 @@ class Workspace:
                 time.sleep(delay)
             response = self.api.request(method, path, **kwargs)
             detail = response.data.get("detail") if isinstance(response.data, dict) else None
-            workspace_busy = response.status_code == 409 and detail == "The VPS workspace is busy. Try again."
+            workspace_busy = response.status_code == 409 and detail == _WORKSPACE_BUSY
             read_busy = ((renewal or method == "GET") and response.status_code == 503
-                         and detail == "Account identity state is busy. Retry this operation.")
+                         and detail == _IDENTITY_BUSY)
             if not (workspace_busy or read_busy):
                 break
         return response_data(response, "SSH renewal" if renewal else
@@ -116,7 +124,7 @@ class Workspace:
         return self._request("POST", self.path + "servers/",
             json_data=dict(selection, name=name, ssh_public_keys=[key]), headers={"Idempotency-Key": request_id})
 
-    def channel(self, server, mode, **fields):
+    def channel(self, server, mode, *, setup_timeout=25, **fields):
         path = self.path + f"servers/{UUID(server)}/recovery/"
         if mode == "renew":
             # A renewal may retry a known rollback within its existing budget.
@@ -125,8 +133,13 @@ class Workspace:
             # controller and retain margin before the relay must close.
             return self._request("POST", path, timeout=25,
                 json_data=dict(mode=mode, transport="ssh", **fields))
-        return response_data(self.api.request("POST", path, timeout=25 if mode == "open" else 8,
-            json_data=dict(mode=mode, transport="ssh", **fields)), "SSH setup" if mode == "open" else "SSH close")
+        response = self.api.request("POST", path, timeout=setup_timeout if mode == "open" else 8,
+            json_data=dict(mode=mode, transport="ssh", **fields))
+        if mode == "open" and isinstance(response.data, dict):
+            detail = response.data.get("detail")
+            if (response.status_code, detail) in ((409, _WORKSPACE_BUSY), (503, _IDENTITY_BUSY)):
+                raise SSHAdmissionBusy(detail)
+        return response_data(response, "SSH setup" if mode == "open" else "SSH close")
 
 
 def running(row):

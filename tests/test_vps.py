@@ -409,3 +409,53 @@ def test_ssh_close_waits_for_inflight_renewal_after_stream_disconnect():
         assert calls == ["open", "renew", "renew", "finished", "close"]
 
     asyncio.run(scenario())
+
+
+def test_ssh_restarts_only_rejected_handshakes_with_new_proofs():
+    api = Mock()
+    api.config.install_id = "install"
+    clients = [AsyncMock() for _ in range(3)]
+    for n, client in enumerate(clients):
+        client.wait_for_binding.return_value = (f"identity{n}", f"challenge{n}")
+    busy = ApiResponse(False, 503, {"detail": "Account identity state is busy. Retry this operation."}, "")
+    conflict = ApiResponse(False, 409, {"detail": "The VPS workspace is busy. Try again."}, "")
+    api.request.side_effect = [busy, conflict, ok({"session": "s"}),
+                               ok(dict(session="s", port=8, lease_seconds=45)), ok({})]
+    with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", side_effect=clients), \
+            patch("dataplicity_cli.cli._vps_native_ssh", new=AsyncMock(return_value=0)) as native:
+        assert asyncio.run(_vps_session(Workspace(api, ORG), ID, "wss://router.example.org/m2m/", [], 40)) == 0
+    native.assert_awaited_once_with(clients[-1], 8, [])
+    for client in clients:
+        client.close.assert_awaited_once()
+    calls = [call.kwargs for call in api.request.call_args_list]
+    assert [c["json_data"]["mode"] for c in calls] == ["open", "open", "open", "renew", "close"]
+    assert 25 < calls[2]["timeout"] < calls[1]["timeout"] < calls[0]["timeout"] <= 40
+    for n in range(3):
+        assert calls[n]["json_data"] == dict(mode="open", transport="ssh",
+                                             identity=f"identity{n}", challenge=f"challenge{n}")
+
+
+@pytest.mark.parametrize("failure,seconds,expected", [
+    (ApiResponse(False, 0, None, "The API request timed out."), 60, "timed out"),
+    (ApiResponse(False, 503, {}, ""), 60, "503"),
+    (ApiResponse(False, 403, {}, ""), 60, "permission"),
+    (ApiResponse(False, 409, {"detail": "different conflict"}, ""), 60, "different conflict"),
+    (ApiResponse(False, 503, {"detail": "The VPS workspace is busy. Try again."}, ""), 60, "busy"),
+    (ApiResponse(False, 409, {"detail": "The VPS workspace is busy. Try again."}, ""), 2, "busy"),
+    (ApiResponse(False, 409, {"detail": "The VPS workspace is busy. Try again."}, ""), 60, "fresh relay"),
+])
+def test_ssh_never_replays_a_proof(failure, seconds, expected):
+    api = Mock()
+    api.config.install_id = "install"
+    api.request.return_value = failure
+    clients = [AsyncMock(), AsyncMock()]
+    for client in clients:
+        client.wait_for_binding.return_value = ("identity", "challenge")
+    with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", side_effect=clients) as factory, \
+            pytest.raises(VPSError, match=expected):
+        asyncio.run(_vps_session(Workspace(api, ORG), ID, "wss://router.example.org/m2m/", [], seconds))
+    assert factory.call_count == (2 if expected == "fresh relay" else 1)
+    api.request.assert_called_once()
+    assert 0 < api.request.call_args.kwargs["timeout"] <= min(seconds, 45)
+    for client in clients[:factory.call_count]:
+        client.close.assert_awaited_once()
