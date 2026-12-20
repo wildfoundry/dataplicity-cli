@@ -478,7 +478,7 @@ def test_default_ssh_resolves_and_binds_in_one_request(tmp_path, ready):
             patch("dataplicity_cli.cli._vps_native_ssh", new=AsyncMock(return_value=0)) as native:
         target = "web-01" if ready else ID
         result = CliRunner().invoke(app, ["--config", str(cfg), "ssh", "vmadmin@" + target, "--org", ORG,
-                                          "-i", "/tmp/key", "--strict-host-key-checking"])
+                                          "-i", str(tmp_path / "key"), "--strict-host-key-checking"])
     assert result.exit_code == 0, result.output
     assert connect.call_args.args[0].startswith("wss://m2m.dataplicity.com/m2m/")
     assert api.call_args_list[0].args == ("POST", f"/api/vps/organisations/{ORG}/ssh/")
@@ -489,7 +489,7 @@ def test_default_ssh_resolves_and_binds_in_one_request(tmp_path, ready):
     assert all(c.args[1].endswith(f"/servers/{ID}/recovery/") for c in api.call_args_list[1:])
     client, port, args = native.await_args.args
     assert client is relay and port == 8 and f"HostKeyAlias=vps-{ID}.{ORG}.dataplicity" in args
-    assert "StrictHostKeyChecking=yes" in args and "/tmp/key" in args and "ForwardAgent=no" in args
+    assert "StrictHostKeyChecking=yes" in args and str(tmp_path / "key") in args and "ForwardAgent=no" in args
 
 
 @pytest.mark.parametrize("org,name", [(ORG, "wrong"), ("a"*64, "web-01")])
