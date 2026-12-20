@@ -35,10 +35,12 @@ def public_key(path: Path) -> str:
     raise VPSError("Supply one Ed25519 public key (.pub). Never submit a private key.")
 
 
-def builds(catalogue):
+def builds(catalogue, *, transient=False):
     networks = {n["id"]: n for n in catalogue["networks"] if n["status"] == "ready"}
     templates = {t["id"] for t in catalogue["templates"] if t["kind"] == "server"}
     for size in catalogue["sizes"]:
+        if transient and size.get("transient_supported") is not True:
+            continue
         if size["available"] is not True or "runner_registration" in size:
             continue
         # The API returns one exact placement tuple per catalogue row.
@@ -85,7 +87,7 @@ class Workspace:
         # conflict. Keep the original placement digest, body and idempotency key.
         # Never retry a stale catalogue, transport error or ambiguous result.
         renewal = method == "POST" and path.endswith("/recovery/") and kwargs["json_data"]["mode"] == "renew"
-        targeted = renewal or (method == "GET" and "target" in (kwargs.get("params") or {}))
+        targeted = renewal or (method == "GET" and bool({"target", "operation"}.intersection(kwargs.get("params") or {})))
         deadline = time.monotonic() + kwargs.get("timeout", 20)
         for delay in (0, 0.4, 1, 2):
             if delay and targeted:
@@ -102,29 +104,90 @@ class Workspace:
                          and detail == _IDENTITY_BUSY)
             if not (workspace_busy or read_busy):
                 break
-        return response_data(response, "SSH renewal" if renewal else
+        label = "SSH" if (kwargs.get("json_data") or {}).get("transport") == "ssh" else "Recovery console"
+        return response_data(response, f"{label} renewal" if renewal else
                              "VPS lookup" if method == "GET" else "VPS request")
 
-    def read(self, timeout=45, *, inventory=False, target=None):
-        data = self._request("GET", self.path + "workspace/", timeout=timeout,
-                             params=({"view": "servers", "target": target} if target is not None
-                                     else {"view": "servers"} if inventory else None))
-        if data["catalogue"]["organisation"] != self.org or not isinstance(data["servers"], list):
-            raise VPSError("Unexpected VPS workspace. Check --org.")
-        return data
+    def read(self, timeout=45, *, inventory=False, target=None, permissions=False, after=None, single_page=False):
+        params = {"view": "servers"} if inventory or target is not None else {}
+        if target is not None:
+            params["target"] = target
+        if permissions:
+            params["permissions"] = "1"
+        if after:
+            params["after"] = str(after)
+        seen = {str(after)}
+        result = None
+        while True:
+            data = self._request("GET", self.path + "workspace/", timeout=timeout, params=dict(params) or None)
+            if data["catalogue"]["organisation"] != self.org or not isinstance(data["servers"], list):
+                raise VPSError("Unexpected VPS workspace. Check --org.")
+            if "server_next" not in data and ("after" in params or single_page or
+                    (target is None and len(data["servers"]) >= 100)):
+                raise VPSError("This Gateway does not support server paging.")
+            if result is None:
+                result = data
+            else:
+                result["servers"].extend(data["servers"])
+                result["server_next"] = data["server_next"]
+            cursor = data.get("server_next")
+            if single_page or not cursor or target is not None:
+                return result
+            cursor = str(UUID(cursor))
+            if cursor in seen:
+                raise VPSError("The Gateway repeated a server page. Refresh the inventory.")
+            seen.add(cursor)
+            params["after"] = cursor
 
-    def create(self, selection, name, key, request_id):
+    def history_page(self, *, timeout=45, **filters):
+        result = self._request("GET", self.path + "workspace/", timeout=timeout,
+                               params={"view": "history", **filters})
+        if (result.get("organisation") != self.org or not isinstance(result.get("recent_operations"), list)
+                or "next" not in result):
+            raise VPSError("Operation lookup unavailable. Check the organisation and Gateway version.")
+        return result
+
+    def preview(self, action, body, key, server=None):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", key):
+            raise VPSError("Invalid idempotency key.")
+        result = response_data(self.api.request("POST", self.path + "preview/",
+            json_data=dict(action=action, server=server, body=body), headers={"Idempotency-Key": key}))
+        checks = ["grant", "request_fields"] + (["target_revision"] if server else [])
+        if result.get("action") != action or result.get("validated") != checks:
+            raise VPSError("Gateway could not validate this preview.")
+        return dict(dry_run=True, organisation=self.org, server=server, action=action, request=body,
+                    validated=result["validated"], submitted=False)
+
+    def write(self, route, body, *, method="POST", key=None):
+        headers = {}
+        if key is not None:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", key):
+                raise VPSError("Invalid idempotency key.")
+            headers["Idempotency-Key"] = key
+        # A number of settings endpoints do not implement idempotency. Never
+        # replay these writes on a conflict or an ambiguous transport failure.
+        response = self.api.request(method, self.path + route, json_data=body, headers=headers)
+        if response.ok and response.status_code == 204:
+            return {"ok": True}
+        result = response_data(response)
+        return dict(result, idempotency_key=key) if key else result
+
+    def create(self, selection, name, keys, request_id, *, dry_run=False):
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", name):
             raise VPSError("Use up to 48 lowercase letters, digits or dashes, starting with a letter.")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id):
             raise VPSError("Invalid idempotency key.")
         # Creation authority ends with the initiating access token. Give the
         # host time to claim the build even after a long catalogue request.
+        body = dict(selection, name=name, ssh_public_keys=[keys] if isinstance(keys, str) else keys)
+        if dry_run:
+            return self.preview("create", body, request_id)
         self.api.ensure_fresh_access_token(skew_seconds=180)
-        return self._request("POST", self.path + "servers/",
-            json_data=dict(selection, name=name, ssh_public_keys=[key]), headers={"Idempotency-Key": request_id})
+        return self._request("POST", self.path + "servers/", json_data=body, headers={"Idempotency-Key": request_id})
 
-    def channel(self, server, mode, *, setup_timeout=25, **fields):
+    def channel(self, server, mode, *, setup_timeout=25, console=False, **fields):
+        if not console:
+            fields["transport"] = "ssh"
         path = self.path + ("ssh/" if server is None and mode == "open" else f"servers/{UUID(server)}/recovery/")
         if mode == "renew":
             # A renewal may retry a known rollback within its existing budget.
@@ -132,14 +195,15 @@ class Workspace:
             # Renew every 10s on a 45s lease. Leave room for a slow
             # controller and retain margin before the relay must close.
             return self._request("POST", path, timeout=25,
-                json_data=dict(mode=mode, transport="ssh", **fields))
+                json_data=dict(mode=mode, **fields))
         response = self.api.request("POST", path, timeout=setup_timeout if mode == "open" else 8,
-            json_data=dict(mode=mode, transport="ssh", **fields))
+            json_data=dict(mode=mode, **fields))
         if mode == "open" and isinstance(response.data, dict):
             detail = response.data.get("detail")
             if (response.status_code, detail) in ((409, _WORKSPACE_BUSY), (503, _IDENTITY_BUSY)):
                 raise SSHAdmissionBusy(detail)
-        return response_data(response, "SSH setup" if mode == "open" else "SSH close")
+        label = "Recovery console" if console else "SSH"
+        return response_data(response, f"{label} setup" if mode == "open" else f"{label} close")
 
 
 def running(row):

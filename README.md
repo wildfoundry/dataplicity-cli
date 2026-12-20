@@ -289,7 +289,16 @@ dataplicity vps history web-01
 dataplicity ssh web-01
 ```
 
-Creation sends only your Ed25519 public key. If several builds match, choose
+See the [VPS command guide](docs/vps.md) for server actions, backups, recovery,
+networking, monitoring, hosted applications, databases, shares and runner pools.
+Use `dataplicity vps permissions web-01` to check current access. Preview
+a lifecycle command with `--dry-run` or track it with `--wait`. A wait timeout
+returns exit code 3. Resume with `dataplicity vps wait OPERATION_UUID` on
+gateways that support operation lookup.
+
+Repeat `--public-key` for up to ten distinct Ed25519 public keys. Use
+`--transient` for a disposable guest without backups or resize on a supported
+placement. If several builds match, choose
 one at the prompt. The CLI waits for the server to report a running state.
 If the wait times out, check `dataplicity vps list` before submitting another build.
 
@@ -298,7 +307,9 @@ organisation identifier for five minutes for history and up to a day for
 production SSH within that login. The service checks access on every request.
 The CLI never caches a server address, SSH grant or session for reuse. Pass `--org HASH` to select the organisation explicitly.
 
-History shows up to ten recent operations in local time, newest first. A host
+History shows operations in local time, newest first. Use `--all` to require
+complete paging support, or narrow the results with `--since`, `--until`,
+`--action`, `--status` and `--limit`. Older gateways show the latest ten events. A host
 can pick up a request before the server is ready. If the CLI shows “Awaiting
 confirmation”, check history again before submitting another request. Use
 `dataplicity --json vps history web-01` for the original timestamps and statuses.

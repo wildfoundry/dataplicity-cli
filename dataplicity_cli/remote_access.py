@@ -131,7 +131,7 @@ async def _close_stream_writer(writer: asyncio.StreamWriter) -> None:
         await writer.wait_closed()
 
 
-async def run_terminal_session(m2m: M2MClient, port: int) -> None:
+async def run_terminal_session(m2m: M2MClient, port: int, *, escape_key: Optional[bytes] = None) -> None:
     queue = m2m.channel_queue(port)
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
@@ -141,6 +141,8 @@ async def run_terminal_session(m2m: M2MClient, port: int) -> None:
         if msvcrt is not None:
             while not stop_event.is_set():
                 data = _read_windows_console_input()
+                if escape_key and escape_key in data:
+                    return
                 if data:
                     await m2m.send_route(port, data)
                 else:
@@ -151,14 +153,14 @@ async def run_terminal_session(m2m: M2MClient, port: int) -> None:
             if not ready:
                 continue
             data = os.read(stdin_fd, 1024)
-            if not data:
+            if not data or (escape_key and escape_key in data):
                 break
             await m2m.send_route(port, data)
 
     async def stdout_loop() -> None:
         while True:
             data = await queue.get()
-            if data is None:
+            if data is None or not isinstance(data, bytes):
                 stop_event.set()
                 break
             os.write(stdout_fd, data)
@@ -166,15 +168,14 @@ async def run_terminal_session(m2m: M2MClient, port: int) -> None:
     with RawTerminal():
         stdin_task = asyncio.create_task(stdin_loop())
         stdout_task = asyncio.create_task(stdout_loop())
-        done, pending = await asyncio.wait(
-            {stdin_task, stdout_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if stdout_task in done:
+        try:
+            await asyncio.wait({stdin_task, stdout_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # A cancelled lease must stop both directions before leaving raw mode.
             stop_event.set()
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(stdin_task, stdout_task, return_exceptions=True)
+            stdin_task.cancel()
+            stdout_task.cancel()
+            await asyncio.gather(stdin_task, stdout_task, return_exceptions=True)
 
 
 async def run_single_command(
