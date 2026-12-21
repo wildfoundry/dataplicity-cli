@@ -399,9 +399,9 @@ def test_ssh_close_waits_for_inflight_renewal_after_stream_disconnect():
             return 0
 
         async def release_later():
-            while not client.close.await_count:
-                await asyncio.sleep(0.01)
+            assert await asyncio.to_thread(in_progress.wait, 5)
             await asyncio.sleep(0.1)
+            client.close.assert_not_awaited()
             release.set()
 
         with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", return_value=client), \
@@ -410,6 +410,7 @@ def test_ssh_close_waits_for_inflight_renewal_after_stream_disconnect():
                 _vps_session(workspace, ID, "wss://router.example.org/m2m/", [], 4), release_later()), 8)
         assert status == 0
         assert calls == ["open", "renew", "renew", "finished", "close"]
+        client.close.assert_awaited_once()
 
     asyncio.run(scenario())
 
