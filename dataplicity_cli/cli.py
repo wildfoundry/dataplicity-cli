@@ -3892,8 +3892,8 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None, co
     deadline = loop.time() + timeout
     client = None
     session = None
-    # Cancelling to_thread doesn't stop an in-flight renewal. Close the stream
-    # immediately but serialize API calls so logout cannot race that renewal.
+    # Serialize API calls even on cancellation. The worker thread can outlive its task.
+    pending_renewal = None
     request_lock = threading.Lock()
 
     async def call(mode, **fields):
@@ -3966,9 +3966,12 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None, co
                 await asyncio.sleep(1)
 
     async def renew(grant):
+        nonlocal pending_renewal
         while True:
             await asyncio.sleep(min(10, grant["lease_seconds"] / 3))
-            current = await call("renew", session=session)
+            pending_renewal = asyncio.create_task(call("renew", session=session))
+            current = await asyncio.shield(pending_renewal)
+            pending_renewal = None
             if (current.get("port") != grant["port"] or current["session"] != session
                     or type(current.get("lease_seconds")) not in (int, float) or not 0 < current["lease_seconds"] <= 45):
                 raise VPSError(f"{label} access changed. Reconnect to authorise a new session.")
@@ -3989,11 +3992,22 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None, co
             await asyncio.wait((lease, stream), return_when=asyncio.FIRST_COMPLETED)
             if lease.done():
                 lease.result()
-            return stream.result()
+            result = stream.result()
+            # OpenSSH has exited and its TCP bridge has stopped. Keep the
+            # authenticated relay alive until an already-issued renewal has
+            # its response. Closing it earlier invalidates that Router call.
+            if pending_renewal is not None:
+                lease.cancel()
+                await asyncio.gather(pending_renewal, return_exceptions=True)
+            return result
         finally:
             for task in (lease, stream):
                 task.cancel()
             await asyncio.gather(lease, stream, return_exceptions=True)
+            if pending_renewal is not None:
+                # On interruption close the transport immediately as before.
+                pending_renewal.cancel()
+                await asyncio.gather(pending_renewal, return_exceptions=True)
     finally:
         if client is not None:
             await client.close()
