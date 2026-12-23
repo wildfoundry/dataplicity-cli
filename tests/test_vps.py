@@ -548,3 +548,49 @@ def test_create_preview_validates_without_submitting(run, tmp_path):
         result = run('--json', 'vps', 'create', 'web-01', '--org', ORG, '--public-key', str(pub), '--dry-run')
     assert not json.loads(result.output)['submitted']
     assert send.call_args.args[1].endswith('/preview/')
+
+
+def test_ssh_refresh_overlaps_connect_but_precedes_admission():
+    import threading
+    connecting = threading.Event()
+    refreshing = threading.Event()
+    fresh = threading.Event()
+    api, relay = Mock(), AsyncMock()
+
+    def refresh(*, skew_seconds):
+        refreshing.set()
+        assert connecting.wait(2)
+        fresh.set()
+        return True
+
+    async def connect():
+        connecting.set()
+        assert await asyncio.to_thread(refreshing.wait, 2)
+
+    def send(*args, **kwargs):
+        assert fresh.is_set()
+        return ok(dict(session="s", port=8, lease_seconds=45, organisation=ORG,
+                       server=dict(id=ID, name="web-01")))
+
+    api.ensure_fresh_access_token.side_effect = refresh
+    api.request.side_effect = send
+    relay.connect.side_effect = connect
+    relay.wait_for_binding.return_value = ("identity", "challenge")
+    with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", return_value=relay), \
+            patch("dataplicity_cli.cli._vps_native_ssh", new=AsyncMock(return_value=0)):
+        assert asyncio.run(_vps_session(Workspace(api, ORG), None, "wss://m2m.dataplicity.com/m2m/",
+                                        Mock(), 4, target="web-01")) == 0
+    api.ensure_fresh_access_token.assert_called_once_with(skew_seconds=240)
+    assert [c.kwargs["json_data"]["mode"] for c in api.request.call_args_list] == ["open", "close"]
+
+
+def test_refresh_error_closes_relay_without_presenting_challenge():
+    api, relay = Mock(), AsyncMock()
+    api.ensure_fresh_access_token.side_effect = RuntimeError("refresh failed")
+    relay.wait_for_binding.return_value = ("identity", "challenge")
+    with patch("dataplicity_cli.tunnel_transport.TunnelM2MClient", return_value=relay), \
+            pytest.raises(RuntimeError, match="refresh failed"):
+        asyncio.run(_vps_session(Workspace(api, ORG), None, "wss://m2m.dataplicity.com/m2m/",
+                                 Mock(), 4, target="web-01"))
+    api.request.assert_not_called()
+    relay.close.assert_awaited_once()

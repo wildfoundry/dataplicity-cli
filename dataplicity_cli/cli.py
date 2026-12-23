@@ -3910,8 +3910,22 @@ async def _vps_session(workspace, server, url, args, timeout, *, target=None, co
         while True:
             client = TunnelM2MClient(websocket_url(url), identity_headers(workspace.api.config.install_id))
             client.frame_bytes = 16384
-            await client.connect()
-            identity, challenge = await client.wait_for_binding()
+            # Only the default SSH endpoint is fixed before authentication.
+            # Its handshake needs the installation header, never the JWT.
+            # Finish any refresh before the first authenticated call. A busy
+            # retry reuses the refreshed token with a new challenge.
+            refresh = None
+            if target and not challenges:
+                refresh = asyncio.create_task(asyncio.to_thread(
+                    workspace.api.ensure_fresh_access_token, skew_seconds=240))
+            try:
+                await client.connect()
+                identity, challenge = await client.wait_for_binding()
+                if refresh is not None:
+                    await refresh
+            finally:
+                if refresh is not None:
+                    await asyncio.gather(refresh, return_exceptions=True)
             if challenge in challenges:
                 raise VPSError(f"{label} setup did not receive a fresh relay challenge.")
             challenges.add(challenge)
@@ -4073,8 +4087,8 @@ def _vps_ssh(ctx, target, org, user, identity_file, strict, remote_command, time
                 raise VPSError(f"{row['name']} is running. The private SSH relay is unavailable. "
                                "No SSH key was tried. Try again shortly.")
             server, args = str(UUID(row["id"])), ssh_args(row)
-        # The session cannot outlive the access token presented on open.
-        workspace.api.ensure_fresh_access_token(skew_seconds=240)
+            # Keep custom gateway refresh ahead of connecting to its endpoint.
+            workspace.api.ensure_fresh_access_token(skew_seconds=240)
         options = {"target": target} if server is None else {}
         raise typer.Exit(asyncio.run(_vps_session(workspace, server, url, args, timeout, **options)))
     except VPSError as exc:
